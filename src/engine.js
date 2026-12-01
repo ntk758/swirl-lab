@@ -582,10 +582,14 @@
     if (!bestPar) return sc;
     return sc.map(x => x.p.model === 'free' && x.cues.c1 > bestPar.cues.c1 - W.freeMargin ? { ...x, score: x.score + 1 } : x).sort((a, b) => a.score - b.score);
   };
-  E.refineParams = function (prep, np) {
+  E.refineParams = function (prep, np, { wide = false } = {}) {
     if (np.model === 'free') return descendFree(prep, np, null, 1);
     const ev = t => t[1] < 0.03 || t[1] > 1.0 ? Infinity : E.objectiveC1(prep, { ...np, A: Math.sign(np.A) * Math.exp(t[0]), rn: t[1], xn: clamp(t[2], 0, 1), yn: clamp(t[3], 0, 1) });
-    const x0 = [Math.log(Math.abs(np.A)), np.rn, np.xn, np.yn];
+    let x0 = [Math.log(Math.abs(np.A)), np.rn, np.xn, np.yn];
+    if (wide) { // 強さと半径は互いに打ち消し合うので、その尾根に沿って広めに探す
+      let bv = ev(x0);
+      for (const sa of [0.8, 0.9, 1.12, 1.25, 1]) for (const sr of [0.85, 0.92, 1, 1.08, 1.15]) { const t = [x0[0] + Math.log(sa), np.rn * sr, np.xn, np.yn], v = ev(t); if (v < bv) { bv = v; x0 = t; } }
+    }
     const [xs, fv] = patternSearch(x0, ev(x0), [0.06, 0.012, 0.004, 0.004], [0.004, 0.001, 0.0004, 0.0004], ev, 120);
     return { ...np, A: Math.sign(np.A) * Math.exp(xs[0]), rn: xs[1], xn: clamp(xs[2], 0, 1), yn: clamp(xs[3], 0, 1), c1: fv };
   };
@@ -606,21 +610,21 @@
       case 'centersFit': return E.findCentersByFit(preps.get('f'), { K: task.K });
       case 'fit': { const prep = preps.get(task.level), sign = task.sign || E.signOf(prep, task.cand); return E.fitParametric(prep, task.cand, task.model, sign); }
       case 'free': return E.fitFree(preps.get(task.level), task.init);
-      case 'refine': { const prep = preps.get(task.level), p = E.refineParams(prep, task.np); return { p, cues: E.cues(prep, p) }; }
+      case 'refine': { const prep = preps.get(task.level), p = E.refineParams(prep, task.np, { wide: task.level === 'hi' }); return { p, cues: task.level === 'hi' ? null : E.cues(prep, p) }; }
       default: throw new Error('unknown task ' + task.kind);
     }
   };
   E.makePreps = function (grays) {
     const cache = {}; let cp = null;
-    return { get: lv => cache[lv] ||= E.prepare(grays[lv], { blur: E.EST_BLUR }), centers: () => cp ||= E.centerPrep(grays.c) };
+    return { get: lv => cache[lv] ||= E.prepare(grays[lv], { blur: lv === 'hi' ? E.HI_BLUR : E.EST_BLUR }), centers: () => cp ||= E.centerPrep(grays.c) };
   };
-  E.EST_BLUR = 1.0;
-  E.ESTIMATE_LEVELS = { c: 256, lo: 192, mid: 320, f: 96 };
+  E.EST_BLUR = 1.0; E.HI_BLUR = 0.7;
+  E.ESTIMATE_LEVELS = { c: 256, lo: 192, mid: 320, f: 96, hi: 640 };
   E.localRunner = async function (grays) { const preps = E.makePreps(grays); return async tasks => tasks.map(t => E.runTask(preps, t)); };
 
   E.estimate = async function (img, { autoCenter = true, hint } = {}, makeRunner = E.localRunner, onProgress = () => {}) {
-    const L = E.ESTIMATE_LEVELS, [gc, glo, gmid, gf] = E.grayPyramid(img, [L.c, L.lo, L.mid, L.f]);
-    const run = await makeRunner({ c: gc, lo: glo, mid: gmid, f: gf });
+    const L = E.ESTIMATE_LEVELS, [gc, glo, gmid, gf, ghi] = E.grayPyramid(img, [L.c, L.lo, L.mid, L.f, L.hi]);
+    const run = await makeRunner({ c: gc, lo: glo, mid: gmid, f: gf, hi: ghi });
     onProgress('centers');
     let centers;
     if (autoCenter) {
@@ -641,6 +645,8 @@
     onProgress('refine');
     const refined = await run([...top, free].map(np => ({ kind: 'refine', level: 'mid', np })));
     const ranked = E.rank(refined);
+    // 最終詰め: 1位の候補だけを高解像度（長辺640px・ぼかし弱め）で詰める。細い線の多い画像で効く
+    if (ranked[0]) { onProgress('final'); const [fin] = await run([{ kind: 'refine', level: 'hi', np: ranked[0].p }]); ranked[0] = { ...ranked[0], p: fin.p }; }
     const best = ranked[0];
     // 渦だと言える根拠が弱い（輪郭がほとんど減らない）か、独立した手がかりと矛盾する（輪のつながりが悪化）なら「自信なし」
     const noSwirl = !best || best.cues.c1local > WEIGHTS.noSwirl || best.cues.c3 > WEIGHTS.c3veto;

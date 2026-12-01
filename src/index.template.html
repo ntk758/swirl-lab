@@ -1,0 +1,199 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>渦巻き復元ラボ</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+JP:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: 作業台。上に画像2枚（渦巻き／復元）、下に操作パネル。狭い画面では縦積み */
+:root {
+  --bg: #f3f5f6; --panel: #ffffff; --fg: #182026; --muted: #5b6770; --line: #d6dde2;
+  --accent: #0f7a8a; --accent-soft: #d8eef1; --good: #1f7a3d; --warn: #a65b00;
+  --font-body: "IBM Plex Sans JP", "Hiragino Sans", "Yu Gothic UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+  color-scheme: light; box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #11171b; --panel: #1a2228; --fg: #e4eaee; --muted: #93a1ab; --line: #2c3740;
+  --accent: #4cc3d3; --accent-soft: #173840; --good: #6fd08e; --warn: #f0a94a; color-scheme: dark } }
+:root[data-theme="dark"] { --bg: #11171b; --panel: #1a2228; --fg: #e4eaee; --muted: #93a1ab; --line: #2c3740;
+  --accent: #4cc3d3; --accent-soft: #173840; --good: #6fd08e; --warn: #f0a94a; color-scheme: dark }
+*, *::before, *::after { box-sizing: border-box; min-width: 0; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.6 var(--font-body); overflow-x: clip;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+.wrap { max-width: 1080px; margin: 0 auto; padding-block: 20px 48px; display: grid; gap: 20px; }
+header { display: grid; gap: 4px; }
+h1 { font-size: 1.6rem; margin: 0; letter-spacing: .02em; text-wrap: balance; }
+h2 { font-size: 1rem; margin: 0; }
+.sub { color: var(--muted); margin: 0; max-width: 66ch; }
+.stage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 680px) { .stage { grid-template-columns: minmax(0, 1fr); } }
+figure { margin: 0; display: grid; gap: 8px; align-content: start; }
+figcaption { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: .85rem; color: var(--muted); flex-wrap: wrap; }
+figcaption b { color: var(--fg); font-weight: 600; letter-spacing: .04em; }
+.view { position: relative; }
+canvas.main { width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+#cvSwirl { cursor: crosshair; touch-action: none; }
+#cvRestore { touch-action: manipulation; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 18px; }
+.sec { border-top: 1px solid var(--line); padding-top: 16px; display: grid; gap: 10px; }
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; flex-wrap: wrap; }
+.seg button { border: 0; background: transparent; color: var(--fg); padding: 10px 12px; min-height: 44px; font: inherit; font-size: .9rem; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--panel); }
+.btn { border: 1px solid var(--line); background: var(--panel); color: var(--fg); border-radius: 8px; padding: 10px 14px; min-height: 44px; font: inherit; font-size: .9rem; cursor: pointer; }
+.btn.primary { border-color: var(--accent); color: var(--accent); font-weight: 500; }
+.btn:disabled { opacity: .5; cursor: progress; }
+button:focus-visible, input:focus-visible, select:focus-visible, label.btn:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+select { font: inherit; font-size: 16px; min-height: 44px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--fg); }
+.field { display: grid; gap: 4px; }
+.field > span { font-weight: 500; }
+.grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px 16px; }
+@media (max-width: 520px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
+.slider { display: grid; gap: 4px; }
+.slider .top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.slider label { font-weight: 500; }
+.slider output { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 1.05rem; white-space: nowrap; }
+.hint { font-size: .82rem; color: var(--muted); }
+input[type=range] { width: 100%; accent-color: var(--accent); height: 32px; }
+.undo output.big { color: var(--accent); font-size: 1.3rem; font-weight: 600; }
+.fine { display: flex; gap: 6px; flex-wrap: wrap; }
+.fine .btn { font-family: var(--font-mono); padding: 6px 10px; min-width: 52px; }
+.meter { font-size: .92rem; color: var(--muted); }
+.meter strong { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--fg); }
+.meter .ok { color: var(--good); } .meter .ng { color: var(--warn); }
+.note { font-size: .82rem; color: var(--muted); margin: 0; }
+.warn { color: var(--warn); }
+.cands { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.cand { display: grid; gap: 6px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--fg); font: inherit; font-size: .82rem; cursor: pointer; text-align: left; }
+.cand canvas { width: 100%; height: auto; border-radius: 4px; display: block; }
+.cand[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.check { display: inline-flex; gap: 8px; align-items: center; font-size: .92rem; cursor: pointer; min-height: 44px; }
+.check input { width: 20px; height: 20px; accent-color: var(--accent); }
+progress { flex: 1; min-width: 120px; height: 8px; accent-color: var(--accent); }
+.curve { width: 100%; height: 150px; display: block; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: .8rem; color: var(--muted); }
+.legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--accent); vertical-align: middle; margin-right: 4px; }
+.legend i.d { border-top: 2px dashed var(--warn); }
+.badge { display: inline-block; font-family: var(--font-mono); font-size: .75rem; border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; color: var(--muted); }
+.save img { max-width: 100%; border: 1px solid var(--line); border-radius: 6px; display: block; }
+@media (prefers-reduced-motion: no-preference) { .cand { transition: box-shadow .15s; } }
+</style></head><body>
+<div class="wrap">
+  <header>
+    <h1>渦巻き復元ラボ</h1>
+    <p class="sub">写真に渦巻きをかけ、逆回転で元に戻します。渦の式（scikit-image・GIMP・直線減衰・自由カーブ）と回転の向きを自動で見分け、加工で失われた細部を計算で取り戻す「高精度復元」も使えます。画像はこの端末の中だけで処理され、どこにも送信されません。</p>
+  </header>
+
+  <div class="stage">
+    <figure>
+      <figcaption><b>渦巻き</b><span id="capCenter">タップ・ドラッグで中心を移動</span></figcaption>
+      <div class="view"><canvas id="cvSwirl" class="main" aria-label="渦巻きのかかった画像。タップで渦の中心を指定"></canvas></div>
+    </figure>
+    <figure>
+      <figcaption><b>復元</b><span id="capRestore">押している間は比較用の画像を表示</span></figcaption>
+      <div class="view"><canvas id="cvRestore" class="main" aria-label="復元した画像"></canvas></div>
+      <div class="seg" role="group" aria-label="復元の表示">
+        <button id="vSimple" type="button" aria-pressed="true">単純な逆変換</button>
+        <button id="vHQ" type="button" aria-pressed="false" disabled>高精度復元</button>
+        <button id="vConf" type="button" aria-pressed="false" disabled>信頼度マップ</button>
+      </div>
+    </figure>
+  </div>
+
+  <section class="panel" aria-label="操作">
+    <div class="row">
+      <label class="btn primary" for="file">写真を選ぶ<input id="file" type="file" accept="image/*"></label>
+      <div class="seg" role="group" aria-label="モード">
+        <button id="modeSelf" type="button" aria-pressed="true">自分で渦巻きをかける</button>
+        <button id="modeGiven" type="button" aria-pressed="false">渦巻き済みの画像を戻す</button>
+      </div>
+    </div>
+    <p id="loadNote" class="note" hidden></p>
+
+    <div id="applyBox" class="sec">
+      <h2>かける側（答え）</h2>
+      <div class="grid2">
+        <label class="field"><span>渦の式</span>
+          <select id="applyModel">
+            <option value="exp">scikit-image（指数で弱まる）</option>
+            <option value="quad">GIMP「渦巻きと吸い込み」</option>
+            <option value="lin">直線で弱まる（JH Labs など）</option>
+            <option value="free2">GIMP を2回重ねがけ（自由カーブ）</option>
+          </select></label>
+        <label class="field"><span>JPEGで保存したことにする</span>
+          <select id="applyJpeg"><option value="0">しない</option><option value="90">品質 90</option><option value="75">品質 75</option><option value="50">品質 50</option></select></label>
+      </div>
+      <div class="slider">
+        <div class="top"><label for="apply">かける強さ</label><output id="applyOut">10.0</output></div>
+        <input id="apply" type="range" min="-200" max="200" step="0.5" value="10">
+        <span class="hint">負の値は逆回り。捜査と同じ状況を試すなら、この値を見ずに右の復元だけを見て合わせてください。</span>
+      </div>
+    </div>
+
+    <div class="sec">
+      <h2>渦の位置と大きさ</h2>
+      <div class="grid2">
+        <div class="slider"><div class="top"><label for="posX">中心（横）</label><output id="posXOut">50%</output></div><input id="posX" type="range" min="0" max="100" step="0.1" value="50"></div>
+        <div class="slider"><div class="top"><label for="posY">中心（縦）</label><output id="posYOut">50%</output></div><input id="posY" type="range" min="0" max="100" step="0.1" value="50"></div>
+        <div class="slider"><div class="top"><label for="radius">半径</label><output id="radiusOut">40%</output></div><input id="radius" type="range" min="5" max="100" step="0.1" value="40"></div>
+        <div class="slider"><div class="top"><label for="aspect">縦の伸び（GIMP の楕円）</label><output id="aspectOut">1.00</output></div><input id="aspect" type="range" min="0.5" max="2" step="0.01" value="1"></div>
+      </div>
+      <span class="hint">左の画像をタップ・ドラッグしても中心を動かせます。半径は画像の短い辺に対する割合です。</span>
+    </div>
+
+    <div class="sec undo">
+      <h2>戻す側</h2>
+      <label class="field"><span>戻す式</span>
+        <select id="undoModel">
+          <option value="exp">scikit-image（指数で弱まる）</option>
+          <option value="quad">GIMP「渦巻きと吸い込み」</option>
+          <option value="lin">直線で弱まる（JH Labs など）</option>
+          <option value="free" disabled>自由カーブ（自動推定の結果）</option>
+        </select></label>
+      <div class="slider">
+        <div class="top"><label for="undo">戻す強さ</label><output id="undoOut" class="big">0.0</output></div>
+        <input id="undo" type="range" min="-200" max="200" step="0.1" value="0">
+        <div class="fine" role="group" aria-label="微調整">
+          <button class="btn" type="button" data-step="-10">−10</button><button class="btn" type="button" data-step="-1">−1</button><button class="btn" type="button" data-step="-0.1">−0.1</button>
+          <button class="btn" type="button" data-step="0.1">+0.1</button><button class="btn" type="button" data-step="1">+1</button><button class="btn" type="button" data-step="10">+10</button>
+        </div>
+        <span class="hint" id="undoHint">強さの単位は式ごとに違います（scikit-image は strength、ほかは中心での回転角〔度〕）。</span>
+      </div>
+      <div class="meter" id="meter" aria-live="polite"></div>
+    </div>
+
+    <div class="sec">
+      <h2>自動で戻す</h2>
+      <div class="row"><button class="btn primary" id="autoBtn" type="button">自動で戻す</button><progress id="autoProg" hidden max="1"></progress></div>
+      <label class="check"><input id="autoCenter" type="checkbox" checked> 渦の中心も画像全体から探す</label>
+      <span class="hint">正解の値は使わず、画像だけから式・向き・強さ・中心・半径を探します。2つの独立した方法で中心の候補を集め、「輪郭が減るか」「渦の名残が消えるか」「輪のつながりが戻るか」の3つの観点で順位を付けます。候補を並べるので、一番自然に戻っているものを選んでください。</span>
+      <div id="cands" class="cands" role="group" aria-label="推定の候補" hidden></div>
+      <div id="autoResult" class="meter" aria-live="polite"></div>
+      <div id="curveBox" hidden>
+        <svg id="curve" class="curve" role="img" aria-label="中心からの距離ごとの回転角"></svg>
+        <div class="legend"><span><i></i>戻すのに使っている回転カーブ</span><span id="lgTruth"><i class="d"></i>かけた回転カーブ（答え）</span></div>
+      </div>
+    </div>
+
+    <div class="sec">
+      <h2>高精度復元</h2>
+      <div class="row"><button class="btn primary" id="hqBtn" type="button">高精度復元</button><progress id="hqProg" hidden max="1"></progress><span id="hqEngine" class="badge" hidden></span></div>
+      <span class="hint">「この元画像に渦をかけ直すと手元の画像と一致する」元画像を繰り返し計算で求め、加工と逆変換の補間でぼけた細部を取り戻します。渦で画像の外に押し出されて写っていない部分は周囲からなめらかに埋め、信頼度マップで斜線を引きます（模様を描き足すことはしません）。</span>
+      <div id="jpegNote" class="meter" aria-live="polite"></div>
+      <div id="hqResult" class="meter" aria-live="polite"></div>
+      <div class="row"><button class="btn" id="saveBtn" type="button" disabled>保存用に画像を開く</button></div>
+      <div id="saveBox" class="save" hidden><span class="hint">画像を長押し（右クリック）して保存できます。</span><img id="saveImg" alt="復元した画像"></div>
+    </div>
+
+    <p class="note">SNSに上げた画像や縮小された画像は、加工時の細部がさらに失われているため、ぴったり合わせても完全には戻りません。中心が1画素、強さが数%ずれるだけでも強い渦では大きく崩れるので、自動推定のあとは微調整ボタンで仕上げてください。</p>
+  </section>
+</div>
+<script id="engine-src"><!--ENGINE--></script>
+<script><!--GPU--></script>
+<script type="text/plain" id="worker-src"><!--WORKER--></script>
+<script><!--UI--></script>
+</body></html>
