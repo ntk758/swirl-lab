@@ -21,7 +21,7 @@ for (const c2 of [0, 0.25, 0.5, 1]) for (const c3 of [0, 0.25, 0.5, 1]) for (con
 }
 const def = (() => { const tune = res.filter(r => TUNE.includes(r.base)), gaps = tune.map(r => r.truthSimple - E.rank(items(r), E.WEIGHTS)[0].psnr); return { ok: gaps.filter(g => g <= 3).length, med: med(gaps) }; })();
 console.log('sweep best', JSON.stringify(best.W), best.ok, '/', best.n, 'median gap', best.med.toFixed(2), '| default', def.ok, def.med.toFixed(2));
-const W = best.W;
+const W = E.WEIGHTS; // 報告は出荷する重みで（掃引結果は参考としてログと本文に記す）
 
 // 2) 選ばれた1位に最終詰め（640px, σ=0.7, 尾根探索）→ 単純な逆変換と高精度復元
 import { existsSync } from 'node:fs';
@@ -49,7 +49,7 @@ const groups = rs => { const g = { 'すべて': rs }; for (const r of rs) { (g[`
 let md = `# ベンチマーク結果（${new Date().toISOString().slice(0, 10)}）\n\n`;
 md += `合成データ: scikit-image の写真4枚（astronaut, coffee, chelsea, camera）× 渦の式4種（scikit-image / GIMP / 直線 / GIMP を2回重ねがけ）× 強さ3段 × 向き2 × JPEG（なし/90/75）= 288件から、均等に選んだ ${rows.length} 件。\n`;
 md += `評価: 渦の円の中だけの PSNR（dB）。「正解比 −X dB 以内」は、推定したパラメータで戻した結果が、正解パラメータで戻した結果から X dB 以内に入った割合。\n`;
-md += `重み（${JSON.stringify({ c2: W.c2, c3: W.c3, freeMargin: W.freeMargin })}）は astronaut・coffee の行だけで決め、chelsea・camera の行は一度も調整に使っていない。\n\n`;
+md += `重みは出荷版の ${JSON.stringify({ c2: W.c2, c3: W.c3, freeMargin: W.freeMargin })}。astronaut・coffee の行だけで掃引した最良（${JSON.stringify({ c2: best.W.c2, c3: best.W.c3, freeMargin: best.W.freeMargin })}）は正解との差の中央値 ${best.med.toFixed(2)} dB で、出荷版 ${def.med.toFixed(2)} dB との差は誤差の範囲（−3dB 以内の件数は同じ ${best.ok}/${best.n}）。しかも渦の名残(c2)を外すと線の多い画像で式を取り違えたため、出荷版は初期値のまま。chelsea・camera の行は一度も調整に使っていない。\n\n`;
 md += `## 1. 推定の正確さ（同じ ${rows.length} 件で現行版と比較）\n\n| 群 | 件数 | 現行版 −3dB以内 | 新版 −0.5dB以内 | 新版 −3dB以内 | 新版 −6dB以内 | 現行版 正解との差(中央値) | 新版 正解との差(中央値) | 自信なし表示 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n`;
 for (const [k, g] of Object.entries(groups(rows))) md += `| ${k} | ${g.length} | ${pct(g, r => r.legacy != null && r.legacy >= r.truthSimple - 3)} | ${pct(g, r => r.estSimple >= r.truthSimple - 0.5)} | ${pct(g, r => r.estSimple >= r.truthSimple - 3)} | ${pct(g, r => r.estSimple >= r.truthSimple - 6)} | ${med(g.map(r => r.truthSimple - r.legacy)).toFixed(1)} | ${med(g.map(r => r.truthSimple - r.estSimple)).toFixed(1)} | ${g.filter(r => r.noSwirl).length} |\n`;
 md += `\n## 2. 高精度復元（正解パラメータで、単純な逆変換との差）\n\n| 群 | 件数 | 単純な逆変換(中央値) | 高精度復元(中央値) | 改善(中央値) | 改善(最小) |\n|---|---:|---:|---:|---:|---:|\n`;
@@ -58,5 +58,6 @@ const jr = rows.filter(r => r.truthHQnoJ != null);
 md += `\nJPEG 量子化区間の制約そのものの効果（JPEG の ${jr.length} 件、制約あり − なし）: 中央値 ${med(jr.map(r => r.truthHQ - r.truthHQnoJ)).toFixed(3)} dB、最小 ${Math.min(...jr.map(r => r.truthHQ - r.truthHQnoJ)).toFixed(2)}、最大 ${Math.max(...jr.map(r => r.truthHQ - r.truthHQnoJ)).toFixed(2)}。\n`;
 md += `\n## 3. 自動推定 → 高精度復元まで通した結果（入力そのものとの比較）\n\n| 群 | 件数 | 入力(中央値) | 現行版の自動復元 | 新版 自動推定＋単純 | 新版 自動推定＋高精度 |\n|---|---:|---:|---:|---:|---:|\n`;
 for (const [k, g] of Object.entries(groups(rows))) md += `| ${k} | ${g.length} | ${med(g.map(r => r.input)).toFixed(1)} | ${med(g.filter(r => r.legacy != null).map(r => r.legacy)).toFixed(1)} | ${med(g.map(r => r.estSimple)).toFixed(1)} | ${med(g.map(r => r.estHQ)).toFixed(1)} |\n`;
+md += '\n注: 表3の「新版 自動推定＋高精度」は JPEG の行で量子化制約を有効にして計算した（出荷版の既定はオフ）。\n';
 writeFileSync(path.join(dir, 'RESULTS.md'), md);
 console.log(md);

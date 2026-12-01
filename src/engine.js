@@ -571,7 +571,7 @@
     const c3 = (ringResidual(rprep, np.xn, np.yn, rn) + eps3) / (ringResidual(prep, np.xn, np.yn, rn) + eps3);
     return { c1, c1local, c2, c3 };
   };
-  const WEIGHTS = { c2: 0, c3: 0.25, freeMargin: 0.001, noSwirl: 0.95, c3veto: 1.0 }; // 重みは bench/finalize.mjs の掃引（調整用写真のみ）で決定
+  const WEIGHTS = { c2: 0.25, c3: 0.25, freeMargin: 0.003, noSwirl: 0.95, c3veto: 1.0 }; // 掃引（bench/finalize.mjs）での差は誤差の範囲だったため初期値のまま
   E.WEIGHTS = WEIGHTS;
   E.scoreOf = (cues, W = WEIGHTS) => cues.c1 + W.c2 * cues.c2 + W.c3 * cues.c3;
   // 順位付け。自由カーブはパラメトリックの上位互換なので、C1（輪郭量）そのもので freeMargin 以上
