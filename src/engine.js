@@ -140,6 +140,25 @@
     }
   }
   E.sample = sample;
+  // sample の転置: 値 src[o..o+c) を、sample(sx,sy) が読む画素へ同じ重みで足し込む
+  function scatter(dst, w, h, c, sx, sy, kernel, src, o) {
+    if (kernel === 'bicubic') {
+      const x1 = Math.floor(sx), y1 = Math.floor(sy);
+      keys(sx - x1, kw); keys(sy - y1, kv);
+      for (let j = 0; j < 4; j++) {
+        const yy = Math.min(h - 1, Math.max(0, y1 - 1 + j)) * w, wy = kv[j];
+        for (let i = 0; i < 4; i++) { const xx = Math.min(w - 1, Math.max(0, x1 - 1 + i)), wt = wy * kw[i], b = (yy + xx) * c; for (let ch = 0; ch < c; ch++) dst[b + ch] += wt * src[o + ch]; }
+      }
+      return;
+    }
+    const cx = Math.min(Math.max(sx, 0), w - 1), cy = Math.min(Math.max(sy, 0), h - 1);
+    if (w < 2 || h < 2) { const b = (Math.round(cy) * w + Math.round(cx)) * c; for (let ch = 0; ch < c; ch++) dst[b + ch] += src[o + ch]; return; }
+    const x0 = Math.min(w - 2, Math.floor(cx)), y0 = Math.min(h - 2, Math.floor(cy)), fx = cx - x0, fy = cy - y0;
+    const i00 = (y0 * w + x0) * c, i10 = i00 + c, i01 = i00 + w * c, i11 = i01 + c;
+    const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+    for (let ch = 0; ch < c; ch++) { const v = src[o + ch]; dst[i00 + ch] += w00 * v; dst[i10 + ch] += w10 * v; dst[i01 + ch] += w01 * v; dst[i11 + ch] += w11 * v; }
+  }
+  E.scatter = scatter;
 
   // 渦をかける(sign=+1) / 戻す(sign=−1)。reg を渡すとその矩形だけ計算し、外は src をコピー。
   E.warp = function (src, p, sign, kernel = 'bilinear', out, reg) {
@@ -245,15 +264,21 @@
     const I = new Float64Array((w + 1) * (h + 1));
     for (let y = 0; y < h; y++) { let rs = 0; for (let x = 0; x < w; x++) { rs += G[y * w + x]; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + rs; } }
     const rect = (x0, y0, x1, y1) => I[y1 * (w + 1) + x1] - I[y0 * (w + 1) + x1] - I[y1 * (w + 1) + x0] + I[y0 * (w + 1) + x0];
-    return { w, h, m: Math.min(w, h), g, co, rect, total: rect(0, 0, w, h) + 1e-12, buf: new Float32Array(w * h), evals: 0 };
+    const total = rect(0, 0, w, h) + 1e-12;
+    return { w, h, m: Math.min(w, h), g, co, G, rect, total, meanG: total / Math.max(1, (w - 2) * (h - 2)), buf: new Float32Array(w * h), ok: new Uint8Array(w * h), src: new Int32Array(w * h), evals: 0 };
   };
 
   // 戻した画像を box 内だけ作る（box 外は入力そのまま）。戻り値 {bx0,by0,bw,bh,buf}
+  // 戻した画像を box 内だけ作る。参照元が画像外の画素は ok=0（そこは「戻せない」）。
   function unswirlBox(prep, p, x0, y0, x1, y1) {
-    const { w, h, co, buf } = prep, f = E.profile(p), k = p.k || 1, cx = p.cx, cy = p.cy, bw = x1 - x0;
+    const { w, h, co, buf, ok, g } = prep, f = E.profile(p), k = p.k || 1, cx = p.cx, cy = p.cy, bw = x1 - x0;
     for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
       const dx = x - cx, dy = (y - cy) * k, a = f(Math.hypot(dx, dy)), cs = Math.cos(a), sn = Math.sin(a);
-      buf[(y - y0) * bw + x - x0] = bsample(co, w, h, cx + cs * dx + sn * dy, cy + (cs * dy - sn * dx) / k);
+      const sx = cx + cs * dx + sn * dy, sy = cy + (cs * dy - sn * dx) / k, q = (y - y0) * bw + x - x0;
+      const v = sx >= 0 && sy >= 0 && sx <= w - 1 && sy <= h - 1;
+      ok[q] = v ? 1 : 0;
+      if (v) { prep.src[q] = Math.round(sy) * w + Math.round(sx); buf[q] = bsample(co, w, h, sx, sy); }
+      else buf[q] = g[Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))];
     }
     return buf;
   }
@@ -262,23 +287,35 @@
     unswirlBox(prep, p, 0, 0, prep.w, prep.h); out.set(prep.buf.subarray(0, prep.w * prep.h));
     return { w: prep.w, h: prep.h, data: out };
   };
-  function boxOf(prep, p) {
-    const ext = E.extent(p) + 2, k = p.k || 1;
+  function boxOf(prep, p, limit) {
+    const ext = (limit ? Math.min(E.extent(p), limit) : E.extent(p)) + 2, k = p.k || 1;
     return [Math.max(1, Math.floor(p.cx - ext)), Math.max(1, Math.floor(p.cy - ext / k)), Math.min(prep.w - 1, Math.ceil(p.cx + ext) + 1), Math.min(prep.h - 1, Math.ceil(p.cy + ext / k) + 1)];
   }
   // C1: 戻した画像全体の輪郭量（勾配の大きさの合計）の、無変換に対する比。小さいほど渦が取れている。
-  E.objectiveC1 = function (prep, np) {
+  // 輪郭量の勘定は「同じ中身どうし」で比べる。戻せる画素 p（参照元も近傍も画像内）について、
+  // 戻した後の勾配の合計 sum と、その画素が元々（渦のかかった画像で）持っていた勾配の合計 orig を比べる。
+  // 渦は中身を並べ替えるだけなので、比較する中身を揃えれば、模様を画面外へ追い出す・平坦な所を
+  // 引き込むといった並べ替えだけの偽解では値が下がらない。下がるのは「ねじれが取れて輪郭が短くなった」時だけ。
+  function c1Parts(prep, np, local) {
     prep.evals++;
-    const p = E.toPixel(np, prep.w, prep.h), [x0, y0, x1, y1] = boxOf(prep, p);
-    if (x1 <= x0 || y1 <= y0) return 1;
-    const ox = x0 - 1, oy = y0 - 1, bw = x1 - x0 + 2, bh = y1 - y0 + 2;
-    const buf = unswirlBox(prep, p, ox, oy, ox + bw, oy + bh);
-    let sum = 0;
-    for (let j = 1; j < bh - 1; j++) for (let i = 1; i < bw - 1; i++) { const q = j * bw + i; sum += Math.hypot(buf[q + 1] - buf[q - 1], buf[q + bw] - buf[q - bw]); }
-    return (prep.total - prep.rect(x0, y0, x1, y1) + sum) / prep.total;
+    const p = E.toPixel(np, prep.w, prep.h), [x0, y0, x1, y1] = boxOf(prep, p, local ? 1.2 * p.R : 0);
+    if (x1 <= x0 || y1 <= y0) return { sum: 0, orig: 0 };
+    const ox = x0 - 1, oy = y0 - 1, bw = x1 - x0 + 2, bh = y1 - y0 + 2, { ok, G } = prep;
+    const buf = unswirlBox(prep, p, ox, oy, ox + bw, oy + bh), src = prep.src;
+    let sum = 0, orig = 0;
+    for (let j = 1; j < bh - 1; j++) for (let i = 1; i < bw - 1; i++) {
+      const q = j * bw + i;
+      if (ok[q] && ok[q + 1] && ok[q - 1] && ok[q + bw] && ok[q - bw]) { sum += Math.hypot(buf[q + 1] - buf[q - 1], buf[q + bw] - buf[q - bw]); orig += G[src[q]]; }
+    }
+    return { sum, orig };
+  }
+  E.objectiveC1 = function (prep, np) {
+    const { sum, orig } = c1Parts(prep, np);
+    return (prep.total - orig + sum) / prep.total;
   };
+  // 渦の範囲内だけで見た輪郭量の比（渦があるかどうかの判定用）
+  E.localC1 = function (prep, np) { const { sum, orig } = c1Parts(prep, np, true); return orig > 0 ? sum / orig : 1; };
 
-  // 中心らしさ: 戻す向き(−s0)と強める向き(+s0)に回した時の輪郭量の差。どちら回りでも中心で大きくなる。
   // 中心らしさ: その点を中心に半径R内を「戻す向き/強める向き」に回し、輪郭量が無変換より減る割合（負ほど中心らしい）。
   // 渦のない場所はどちらに回しても輪郭が増えるので正になる。平坦な所は tau で抑え、画像外を参照する画素は使わない。
   E.centerScore = function (prep, xn, yn, rn, s0, shape) {
@@ -354,6 +391,25 @@
     }).sort((a, b) => a.score - b.score);
   };
 
+  // 第2の中心検出: 低解像度で「その点を中心に回し戻すと全体の輪郭量がどれだけ減るか」を直接試す。
+  // 輪郭の減り方が弱い緩い渦でも、全体の C1 で見れば拾える。
+  E.findCentersByFit = function (prep, { K = 2, n = CF.grid } = {}) {
+    const X = linspace(.06, .94, n), Y = linspace(.06, .94, n), scored = [];
+    for (const x of X) for (const y of Y) {
+      let v = Infinity, br = .3;
+      for (const rn of CF.radii) for (const [model, As] of [['exp', CF.exp], ['lin', CF.lin]]) for (const A of As) for (const sg of [1, -1]) {
+        const c = E.objectiveC1(prep, { model, A: sg * A, xn: x, yn: y, rn, k: 1 }); if (c < v) { v = c; br = rn; }
+      }
+      scored.push([v, x, y, br]);
+    }
+    scored.sort((a, b) => a[0] - b[0]);
+    const picks = [];
+    for (const p of scored) { if (p[0] >= 1) break; if (picks.every(q => Math.hypot(q[1] - p[1], q[2] - p[2]) > .15)) picks.push(p); if (picks.length >= K) break; }
+    return picks.map(p => ({ xn: p[1], yn: p[2], rn: p[3], score: p[0] - 1 }));
+  };
+  const CF = { grid: 9, radii: [.2, .32, .45], exp: [5, 15], lin: [1.2, 3.5], side: 96 };
+  E.CF = CF;
+
   // パターン探索（Hooke–Jeeves の簡易版）。vars: 初期値配列, steps/mins: 刻み, f: 配列→値
   function patternSearch(x, fx, steps, mins, f, maxEval = 160) {
     let n = 0; steps = steps.slice();
@@ -384,7 +440,7 @@
     }
     [v, A, xn, yn, rn, k] = best;
     const [xs, fv] = patternSearch([Math.log(A), rn, xn, yn], v, [0.2, 0.04, 0.01, 0.01], [0.01, 0.002, 0.0008, 0.0008],
-      t => t[1] < 0.03 || t[1] > 1.2 ? Infinity : ev(Math.exp(t[0]), clamp(t[2], 0, 1), clamp(t[3], 0, 1), t[1], k));
+      t => t[1] < 0.03 || t[1] > 1.0 ? Infinity : ev(Math.exp(t[0]), clamp(t[2], 0, 1), clamp(t[3], 0, 1), t[1], k));
     return { model, A: sign * Math.exp(xs[0]), rn: xs[1], xn: clamp(xs[2], 0, 1), yn: clamp(xs[3], 0, 1), k, c1: fv };
   };
 
@@ -463,10 +519,16 @@
       const f2 = ev(k2, init.xn, init.yn);
       if (f2 < fs) { start = k2; fs = f2; }
     }
-    // 増分（非負）の座標降下
-    let inc = toInc(start), xn = init.xn, yn = init.yn, r = rn;
-    const build = (ic) => E.makeFree(r * prep.m, ic, sign);
-    for (let sweep = 0; sweep < 2; sweep++) {
+    return descendFree(prep, { model: 'free', A: start[0], knots: start, xn: init.xn, yn: init.yn, rn, k }, fs, 2);
+  };
+  // 自由カーブの座標降下（増分は非負に保つ＝単調・同符号）
+  function descendFree(prep, np, fs, sweeps) {
+    const sign = Math.sign(np.knots[0]) || 1, k = np.k || 1;
+    const ev = (knots, xn, yn, r) => E.objectiveC1(prep, { model: 'free', A: knots[0], knots, xn, yn, rn: r, k });
+    let inc = Array.from({ length: NK }, (_, i) => Math.abs(np.knots[i]) - Math.abs(np.knots[i + 1])), xn = np.xn, yn = np.yn, r = np.rn;
+    if (fs == null) fs = ev(np.knots, xn, yn, r);
+    const build = ic => E.makeFree(r * prep.m, ic, sign);
+    for (let sweep = 0; sweep < sweeps; sweep++) {
       for (let i = 0; i < NK; i++) {
         const base = inc[i], tries = base > 1e-6 ? [0, base * 0.5, base * 0.8, base * 1.25, base * 2] : [0.02, 0.08, 0.2];
         for (const t of tries) { const ic = inc.slice(); ic[i] = t; const v = ev(build(ic), xn, yn, r); if (v < fs) { fs = v; inc = ic; } }
@@ -477,6 +539,322 @@
     }
     const knots = build(inc);
     return { model: 'free', A: knots[0], knots, xn, yn, rn: r, k, c1: fs };
+  }
+
+  // ===================== cues & ranking =====================
+  // C2: 渦の残り。エッジ方向 ψ と極角 θ の差 sin2(ψ−θ) の、同心円帯ごとの勾配²重み付き平均の絶対値和。
+  function spiralIndex(g, w, h, cx, cy, R) {
+    const NB = 8, Rm = 1.2 * R, s = new Float64Array(NB), e = new Float64Array(NB);
+    const x0 = Math.max(1, Math.floor(cx - Rm)), x1 = Math.min(w - 1, Math.ceil(cx + Rm)), y0 = Math.max(1, Math.floor(cy - Rm)), y1 = Math.min(h - 1, Math.ceil(cy + Rm));
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const dx = x - cx, dy = y - cy, rho = Math.hypot(dx, dy); if (rho >= Rm || rho < 1) continue;
+      const i = y * w + x, gx = g[i + 1] - g[i - 1], gy = g[i + w] - g[i - w], m2 = gx * gx + gy * gy; if (m2 < 1e-10) continue;
+      // sin2(ψ−θ) = 2 sin(ψ−θ) cos(ψ−θ)、(gx,gy) と (dx,dy) から三角関数なしで
+      const cp = (gx * dx + gy * dy) / (Math.sqrt(m2) * rho), sp = (gy * dx - gx * dy) / (Math.sqrt(m2) * rho), b = Math.min(NB - 1, Math.floor(rho / Rm * NB));
+      s[b] += m2 * 2 * sp * cp; e[b] += m2;
+    }
+    let tot = 0, et = 0; for (let b = 0; b < NB; b++) { tot += Math.abs(s[b]); et += e[b]; }
+    return et > 0 ? tot / et : 0;
+  }
+  function ringResidual(prep, xn, yn, rn) {
+    const rs = E.ringShifts(prep, xn, yn, Math.min(rn * 1.1, 1.2), { step: 2 });
+    let a = 0, wsum = 0; for (let i = 0; i < rs.shift.length; i++) { a += rs.weight[i] * Math.abs(rs.shift[i]); wsum += rs.weight[i]; }
+    return wsum > 0 ? a / wsum : 0;
+  }
+  E.cues = function (prep, np) {
+    const c1 = E.objectiveC1(prep, np), c1local = E.localC1(prep, np);
+    const p = E.toPixel(np, prep.w, prep.h), R = Math.min(E.extent(p), 1.5 * p.R), restored = E.unswirlGray(prep, np);
+    const eps2 = 0.02, eps3 = 0.004;
+    const c2 = (spiralIndex(restored.data, prep.w, prep.h, p.cx, p.cy, R) + eps2) / (spiralIndex(prep.g, prep.w, prep.h, p.cx, p.cy, R) + eps2);
+    const rprep = E.prepare(restored), rn = R / prep.m;
+    const c3 = (ringResidual(rprep, np.xn, np.yn, rn) + eps3) / (ringResidual(prep, np.xn, np.yn, rn) + eps3);
+    return { c1, c1local, c2, c3 };
+  };
+  const WEIGHTS = { c2: 0.25, c3: 0.25, freeMargin: 0.003, noSwirl: 0.95, c3veto: 1.0 };
+  E.WEIGHTS = WEIGHTS;
+  E.scoreOf = (cues, W = WEIGHTS) => cues.c1 + W.c2 * cues.c2 + W.c3 * cues.c3;
+  // 順位付け。自由カーブはパラメトリックの上位互換なので、C1（輪郭量）そのもので freeMargin 以上
+  // 良くなった時だけ採用する（補助の手がかりのばらつきで選ばれないように）。
+  E.rank = function (list, W = WEIGHTS) {
+    const sc = list.map(x => ({ ...x, score: E.scoreOf(x.cues, W) })).sort((a, b) => a.score - b.score);
+    const bestPar = sc.find(x => x.p.model !== 'free');
+    if (!bestPar) return sc;
+    return sc.map(x => x.p.model === 'free' && x.cues.c1 > bestPar.cues.c1 - W.freeMargin ? { ...x, score: x.score + 1 } : x).sort((a, b) => a.score - b.score);
+  };
+  E.refineParams = function (prep, np) {
+    if (np.model === 'free') return descendFree(prep, np, null, 1);
+    const ev = t => t[1] < 0.03 || t[1] > 1.0 ? Infinity : E.objectiveC1(prep, { ...np, A: Math.sign(np.A) * Math.exp(t[0]), rn: t[1], xn: clamp(t[2], 0, 1), yn: clamp(t[3], 0, 1) });
+    const x0 = [Math.log(Math.abs(np.A)), np.rn, np.xn, np.yn];
+    const [xs, fv] = patternSearch(x0, ev(x0), [0.06, 0.012, 0.004, 0.004], [0.004, 0.001, 0.0004, 0.0004], ev, 120);
+    return { ...np, A: Math.sign(np.A) * Math.exp(xs[0]), rn: xs[1], xn: clamp(xs[2], 0, 1), yn: clamp(xs[3], 0, 1), c1: fv };
+  };
+  // 回転方向の判定（安い試し回しで、輪郭が減る向き）
+  E.signOf = function (prep, cand) {
+    let bp = Infinity, bn = Infinity;
+    for (const [model, As] of [['exp', [5, 15]], ['lin', [1.5, 4]]]) for (const A of As) {
+      bp = Math.min(bp, E.objectiveC1(prep, { model, A, xn: cand.xn, yn: cand.yn, rn: cand.rn, k: 1 }));
+      bn = Math.min(bn, E.objectiveC1(prep, { model, A: -A, xn: cand.xn, yn: cand.yn, rn: cand.rn, k: 1 }));
+    }
+    return bp <= bn ? 1 : -1;
+  };
+
+  // Worker でも同じ処理ができるよう、推定は「タスク」の列として表す。
+  E.runTask = function (preps, task) {
+    switch (task.kind) {
+      case 'centers': return E.findCenters(preps.centers(), { K: task.K, region: task.region });
+      case 'centersFit': return E.findCentersByFit(preps.get('f'), { K: task.K });
+      case 'fit': { const prep = preps.get(task.level), sign = task.sign || E.signOf(prep, task.cand); return E.fitParametric(prep, task.cand, task.model, sign); }
+      case 'free': return E.fitFree(preps.get(task.level), task.init);
+      case 'refine': { const prep = preps.get(task.level), p = E.refineParams(prep, task.np); return { p, cues: E.cues(prep, p) }; }
+      default: throw new Error('unknown task ' + task.kind);
+    }
+  };
+  E.makePreps = function (grays) {
+    const cache = {}; let cp = null;
+    return { get: lv => cache[lv] ||= E.prepare(grays[lv], { blur: E.EST_BLUR }), centers: () => cp ||= E.centerPrep(grays.c) };
+  };
+  E.EST_BLUR = 1.0;
+  E.ESTIMATE_LEVELS = { c: 256, lo: 192, mid: 320, f: 96 };
+  E.localRunner = async function (grays) { const preps = E.makePreps(grays); return async tasks => tasks.map(t => E.runTask(preps, t)); };
+
+  E.estimate = async function (img, { autoCenter = true, hint } = {}, makeRunner = E.localRunner, onProgress = () => {}) {
+    const L = E.ESTIMATE_LEVELS, [gc, glo, gmid, gf] = E.grayPyramid(img, [L.c, L.lo, L.mid, L.f]);
+    const run = await makeRunner({ c: gc, lo: glo, mid: gmid, f: gf });
+    onProgress('centers');
+    let centers;
+    if (autoCenter) {
+      // 2つの独立した検出器（局所の輪郭の減り方／低解像度での全体当てはめ）の候補を合わせる
+      const [a, b] = await run([{ kind: 'centers', K: 4 }, { kind: 'centersFit', K: 2 }]);
+      centers = a.slice();
+      for (const c of b) if (centers.every(q => Math.hypot(q.xn - c.xn, q.yn - c.yn) > 0.05)) centers.push(c);
+    } else [centers] = await run([{ kind: 'centers', K: 2, region: hint }]);
+    if (!centers.length) centers = [{ xn: hint ? hint.xn : .5, yn: hint ? hint.yn : .5, rn: .3 }];
+    onProgress('fit');
+    const fits = await run(centers.flatMap(c => ['exp', 'quad', 'lin'].map(model => ({ kind: 'fit', level: 'lo', cand: c, model }))));
+    fits.sort((a, b) => a.c1 - b.c1);
+    onProgress('free');
+    const [free] = await run([{ kind: 'free', level: 'lo', init: fits[0] }]);
+    // 上位候補（中心が近いものは1つに）＋自由カーブを中解像度で詰めて多角的に評価
+    const top = [];
+    for (const f of fits) { if (top.filter(t => Math.hypot(t.xn - f.xn, t.yn - f.yn) < 0.05).length < 3) top.push(f); if (top.length >= 5) break; }
+    onProgress('refine');
+    const refined = await run([...top, free].map(np => ({ kind: 'refine', level: 'mid', np })));
+    const ranked = E.rank(refined);
+    const best = ranked[0];
+    // 渦だと言える根拠が弱い（輪郭がほとんど減らない）か、独立した手がかりと矛盾する（輪のつながりが悪化）なら「自信なし」
+    const noSwirl = !best || best.cues.c1local > WEIGHTS.noSwirl || best.cues.c3 > WEIGHTS.c3veto;
+    return { noSwirl, cands: ranked.map(r => ({ p: E.toPixel(r.p, img.w, img.h), np: r.p, score: r.score, cues: r.cues })) };
+  };
+
+  // ===================== reconstruction (CPU) =====================
+  // 渦の影響範囲（|a|·ρ > 0.05px）の外接矩形 + 8px
+  E.reconRegion = function (p, w, h) {
+    const ext = E.extent(p) + 8, k = p.k || 1;
+    return { x0: Math.max(0, Math.floor(p.cx - ext)), y0: Math.max(0, Math.floor(p.cy - ext / k)), x1: Math.min(w, Math.ceil(p.cx + ext) + 1), y1: Math.min(h, Math.ceil(p.cy + ext / k) + 1) };
+  };
+  E.opA = (x, p, kernel, reg, out) => E.warp(x, p, 1, kernel, out, reg).img;   // 元画像 → 渦のかかった画像
+  // 戻し演算子 = A の厳密な転置（散布）。強いねじれの所では逆写像で集める近似は転置から大きくずれ、反復が発散するため。
+  E.opB = function (r, p, kernel, reg, out) {
+    const { w, h, c, data } = r;
+    out = out || E.newImg(w, h, c);
+    const od = out.data, f = E.profile(p), k = p.k || 1, pcx = p.cx, pcy = p.cy;
+    const x0 = reg ? reg.x0 : 0, y0 = reg ? reg.y0 : 0, x1 = reg ? reg.x1 : w, y1 = reg ? reg.y1 : h;
+    if (reg) { od.set(data); for (let y = y0; y < y1; y++) od.fill(0, (y * w + x0) * c, (y * w + x1) * c); } else od.fill(0);
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const dx = x - pcx, dy = (y - pcy) * k, a = f(Math.hypot(dx, dy)), cs = Math.cos(a), sn = Math.sin(a);
+      const sx = pcx + cs * dx - sn * dy, sy = pcy + (sn * dx + cs * dy) / k, o = (y * w + x) * c;
+      scatter(od, w, h, c, sx, sy, kernel, data, o);
+    }
+    return out;
+  };
+  // 前進写像で参照元が画像内に収まる出力画素（=データとして使える画素）
+  E.validMask = function (p, w, h, kernel, reg) {
+    const { valid } = E.warp(E.newImg(w, h, 1), p, 1, kernel, undefined, reg), m = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) m[i] = valid[i];
+    return m;
+  };
+  // 被覆率 c = B·m。元画像のその画素が、渦のかかった画像にどれだけ写っているか（0 なら完全に失われている）
+  E.coverage = function (p, w, h, kernel = 'bilinear', reg) {
+    reg = reg || E.reconRegion(p, w, h);
+    const mi = { w, h, c: 1, data: E.validMask(p, w, h, kernel, reg) };
+    return E.opB(mi, p, kernel, reg).data;
+  };
+  // 重み付きのプッシュプル補間。weight=1 の画素はそのまま、0 の画素は周囲からなめらかに埋める。
+  E.pushPullFill = function (img, weight) {
+    const { w, h, c } = img, levels = [];
+    let W = w, H = h, val = new Float32Array(w * h * c), wt = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) { const a = Math.min(1, Math.max(0, weight[i])); wt[i] = a; for (let k = 0; k < c; k++) val[i * c + k] = img.data[i * c + k] * a; }
+    levels.push({ W, H, val, wt });
+    while (W > 1 || H > 1) {
+      const W2 = Math.max(1, Math.ceil(W / 2)), H2 = Math.max(1, Math.ceil(H / 2)), v2 = new Float32Array(W2 * H2 * c), w2 = new Float32Array(W2 * H2);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = y * W + x, o = (y >> 1) * W2 + (x >> 1); w2[o] += wt[i]; for (let k = 0; k < c; k++) v2[o * c + k] += val[i * c + k]; }
+      for (let i = 0; i < W2 * H2; i++) { const s = w2[i]; if (s > 0) { for (let k = 0; k < c; k++) v2[i * c + k] /= s; w2[i] = Math.min(1, s); for (let k = 0; k < c; k++) v2[i * c + k] *= w2[i]; } }
+      W = W2; H = H2; val = v2; wt = w2; levels.push({ W, H, val, wt });
+    }
+    // 上から順に、重みの足りない分を粗い段で補う
+    let up = null;
+    for (let l = levels.length - 1; l >= 0; l--) {
+      const L = levels[l], out = new Float32Array(L.W * L.H * c);
+      for (let y = 0; y < L.H; y++) for (let x = 0; x < L.W; x++) {
+        const i = y * L.W + x, a = L.wt[i];
+        for (let k = 0; k < c; k++) {
+          const coarse = up ? up.v[((y >> 1) * up.W + (x >> 1)) * c + k] : 0;
+          out[i * c + k] = L.val[i * c + k] + (1 - a) * coarse; // val は a 倍済み
+        }
+      }
+      up = { v: out, W: L.W };
+    }
+    return { w, h, c, data: up.v };
+  };
+  // Huber-TV の勾配（各チャネル独立、reg 内だけ）
+  function tvGrad(x, delta, reg, out) {
+    const { w, c, data } = x, { x0, y0, x1, y1 } = reg, bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    const px = new Float32Array(bw * bh * c), py = new Float32Array(bw * bh * c), hh = x.h;
+    for (let y = Math.max(0, y0 - 1); y < y1; y++) for (let xx = Math.max(0, x0 - 1); xx < x1; xx++) {
+      const i = y * w + xx, q = ((y - y0 + 1) * bw + xx - x0 + 1) * c;
+      for (let k = 0; k < c; k++) {
+        const v = data[i * c + k], dx = xx + 1 < w ? data[(i + 1) * c + k] - v : 0, dy = y + 1 < hh ? data[(i + w) * c + k] - v : 0;
+        const n = Math.max(delta, Math.hypot(dx, dy));
+        if (q >= 0) { px[q + k] = dx / n; py[q + k] = dy / n; }
+      }
+    }
+    for (let y = y0; y < y1; y++) for (let xx = x0; xx < x1; xx++) {
+      const q = ((y - y0 + 1) * bw + xx - x0 + 1) * c, ql = q - c, qu = q - bw * c, o = (y * w + xx) * c;
+      for (let k = 0; k < c; k++) out[o + k] = -(px[q + k] - px[ql + k] + py[q + k] - py[qu + k]);
+    }
+    return out;
+  }
+  E.RECON = { iters: 60, lambda: 1, huber: 4 };
+  E.reconstruct = function (y, p, opts = {}) {
+    const { kernel = 'bilinear', iters = E.RECON.iters, lambda = E.RECON.lambda, huber = E.RECON.huber, jpeg, onProgress } = opts;
+    const { w, h, c } = y, reg = E.reconRegion(p, w, h), { x0, y0, x1, y1 } = reg;
+    const m = E.validMask(p, w, h, kernel, reg), cov = E.opB({ w, h, c: 1, data: m }, p, kernel, reg).data;
+    // 初期値: 単純な逆変換。写っていない画素は周囲から埋める
+    let x = E.warp(y, p, -1, kernel, undefined, reg).img;
+    const wt = new Float32Array(w * h).fill(1);
+    let holes = false;
+    for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx, cv = cov[i]; if (cv < 0.5) { wt[i] = cv < 0.1 ? 0 : cv; holes = true; } }
+    if (holes) { const f = E.pushPullFill(x, wt); for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx; if (wt[i] < 1) for (let k = 0; k < c; k++) x.data[i * c + k] = f.data[i * c + k]; } }
+    let covMax = 1; for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) covMax = Math.max(covMax, cov[yy * w + xx]);
+    const tau = 1 / (covMax + 8 * lambda / huber);
+    let z = E.cloneImg(x), t = 1, prevRes = Infinity, yEff = y;
+    const Az = E.newImg(w, h, c), r = E.newImg(w, h, c), g = E.newImg(w, h, c), tv = new Float32Array(w * h * c), xNew = E.cloneImg(x);
+    for (let it = 0; it < iters; it++) {
+      E.opA(z, p, kernel, reg, Az);
+      if (jpeg && it >= 20 && (it - 20) % 10 === 0 && E.jpegProject) yEff = E.jpegProject(Az, y, jpeg.info, jpeg.offset, reg);
+      let res = 0;
+      for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx, mm = m[i]; for (let k = 0; k < c; k++) { const d = mm * (Az.data[i * c + k] - yEff.data[i * c + k]); r.data[i * c + k] = d; res += d * d; } }
+      E.opB(r, p, kernel, reg, g);
+      tvGrad(z, huber, reg, tv);
+      for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const o = (yy * w + xx) * c; for (let k = 0; k < c; k++) xNew.data[o + k] = Math.min(255, Math.max(0, z.data[o + k] - tau * (g.data[o + k] + lambda * tv[o + k]))); }
+      if (res > prevRes) t = 1; // 残差が増えたら加速をやめる
+      prevRes = res;
+      const tN = (1 + Math.sqrt(1 + 4 * t * t)) / 2, beta = (t - 1) / tN;
+      for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const o = (yy * w + xx) * c; for (let k = 0; k < c; k++) { const v = xNew.data[o + k]; z.data[o + k] = v + beta * (v - x.data[o + k]); x.data[o + k] = v; } }
+      t = tN;
+      if (onProgress) onProgress((it + 1) / iters);
+    }
+    return { x, coverage: cov, reg };
+  };
+
+  // ===================== JPEG =====================
+  const ZZ = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
+  const STD_LUMA = [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99];
+  // JPEG のヘッダーから量子化表・サンプリング・EXIF の向きを読む（画素の復号はしない）
+  E.parseJpeg = function (b) {
+    if (!b || b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
+    const tables = {}, info = { orientation: 1 };
+    let i = 2, comps = null;
+    const u16 = j => (b[j] << 8) | b[j + 1];
+    while (i + 4 <= b.length) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const mk = b[i + 1];
+      if (mk === 0xff) { i++; continue; }
+      if (mk === 0xd8 || (mk >= 0xd0 && mk <= 0xd7) || mk === 0x01) { i += 2; continue; }
+      if (mk === 0xd9 || mk === 0xda) break;
+      const len = u16(i + 2), s = i + 4, e = i + 2 + len;
+      if (e > b.length) break;
+      if (mk === 0xdb) {
+        let j = s;
+        while (j < e) {
+          const pq = b[j] >> 4, tq = b[j] & 15, q = new Int32Array(64); j++;
+          for (let k = 0; k < 64; k++) { q[ZZ[k]] = pq ? u16(j + 2 * k) : b[j + k]; }
+          j += pq ? 128 : 64; tables[tq] = q;
+        }
+      } else if (mk >= 0xc0 && mk <= 0xc2) {
+        info.height = u16(s + 1); info.width = u16(s + 3);
+        const n = b[s + 5]; comps = [];
+        for (let k = 0; k < n; k++) { const o = s + 6 + 3 * k; comps.push({ id: b[o], H: b[o + 1] >> 4, V: b[o + 1] & 15, tq: b[o + 2] }); }
+      } else if (mk === 0xe1 && b[s] === 0x45 && b[s + 1] === 0x78 && b[s + 2] === 0x69 && b[s + 3] === 0x66) {
+        const t = s + 6, le = b[t] === 0x49;
+        const r16 = j => le ? b[j] | (b[j + 1] << 8) : u16(j), r32 = j => le ? (b[j] | (b[j + 1] << 8) | (b[j + 2] << 16)) + b[j + 3] * 16777216 : b[j] * 16777216 + ((b[j + 1] << 16) | (b[j + 2] << 8) | b[j + 3]);
+        const ifd = t + r32(t + 4), n = r16(ifd);
+        for (let k = 0; k < n; k++) { const en = ifd + 2 + 12 * k; if (en + 12 > e) break; if (r16(en) === 0x0112) info.orientation = r16(en + 8); }
+      }
+      i = e;
+    }
+    if (!comps || !tables[comps[0].tq]) return null;
+    info.qLuma = tables[comps[0].tq];
+    info.qChroma = comps[1] && tables[comps[1].tq] ? tables[comps[1].tq] : null;
+    if (comps.length === 1) info.sampling = 'gray';
+    else { const y = comps[0], c = comps[1]; info.sampling = y.H === c.H && y.V === c.V ? '4:4:4' : y.H === 2 * c.H && y.V === 2 * c.V ? '4:2:0' : y.H === 2 * c.H && y.V === c.V ? '4:2:2' : 'other'; }
+    const S = Array.from(info.qLuma, (q, k) => q * 100 / STD_LUMA[k]).sort((a, b) => a - b)[32];
+    info.quality = Math.round(S <= 100 ? (200 - S) / 2 : 5000 / S);
+    return info;
+  };
+  E.jpegUsable = function (info, img, scaled) {
+    if (!info) return { ok: false, reason: 'JPEGではないため' };
+    if (scaled) return { ok: false, reason: '大きな画像を縮小して処理しているため' };
+    if (info.orientation !== 1) return { ok: false, reason: '写真の向き（EXIF）が回転されているため' };
+    if (info.width !== img.w || info.height !== img.h) return { ok: false, reason: '画像の大きさがJPEGの記録と一致しないため' };
+    return { ok: true };
+  };
+  // 8×8 DCT（JPEG と同じ正規化）
+  const DC = new Float64Array(64);
+  for (let u = 0; u < 8; u++) for (let x = 0; x < 8; x++) DC[u * 8 + x] = (u === 0 ? Math.SQRT1_2 : 1) * 0.5 * Math.cos((2 * x + 1) * u * Math.PI / 16);
+  const tmp64 = new Float64Array(64);
+  E.dct8x8 = function (src, dst) {
+    for (let y = 0; y < 8; y++) for (let u = 0; u < 8; u++) { let s = 0; for (let x = 0; x < 8; x++) s += DC[u * 8 + x] * src[y * 8 + x]; tmp64[y * 8 + u] = s; }
+    for (let v = 0; v < 8; v++) for (let u = 0; u < 8; u++) { let s = 0; for (let y = 0; y < 8; y++) s += DC[v * 8 + y] * tmp64[y * 8 + u]; dst[v * 8 + u] = s; }
+  };
+  E.idct8x8 = function (src, dst) {
+    for (let v = 0; v < 8; v++) for (let x = 0; x < 8; x++) { let s = 0; for (let u = 0; u < 8; u++) s += DC[u * 8 + x] * src[v * 8 + u]; tmp64[v * 8 + x] = s; }
+    for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) { let s = 0; for (let v = 0; v < 8; v++) s += DC[v * 8 + y] * tmp64[v * 8 + x]; dst[y * 8 + x] = s; }
+  };
+  const lumaAt = (d, i) => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  // 8×8 の格子のずれ（左上を何画素切り取られたか）をブロック境界の段差から推定
+  E.gridOffset = function (img) {
+    const { w, h, c, data } = img, Y = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) Y[i] = c === 3 ? lumaAt(data, i * 3) : data[i];
+    const col = new Float64Array(8), row = new Float64Array(8);
+    for (let y = 0; y < h; y++) for (let x = 1; x < w; x++) col[x & 7] += Math.abs(Y[y * w + x] - Y[y * w + x - 1]);
+    for (let y = 1; y < h; y++) for (let x = 0; x < w; x++) row[y & 7] += Math.abs(Y[y * w + x] - Y[(y - 1) * w + x]);
+    // 確からしさ: 一番大きい位相の段差が他の7位相から標準偏差いくつ分離れているか(z)。z≈2 は無圧縮と区別できない。
+    const bestOf = a => { let b = 0; for (let k = 1; k < 8; k++) if (a[k] > a[b]) b = k; const rest = [...a].filter((_, k) => k !== b), m = rest.reduce((s, v) => s + v, 0) / 7, sd = Math.sqrt(rest.reduce((s, v) => s + (v - m) ** 2, 0) / 6); const z = (a[b] - m) / (sd + 1e-9); return { k: b, conf: Math.min(1, Math.max(0, 1 - 2 / z)) }; };
+    const bx = bestOf(col), by = bestOf(row);
+    // 境界が x ≡ k (mod 8) にある = 左を (8−k) mod 8 画素切り取られている。
+    // なお JPEG ファイルそのものなら格子は定義上 (0,0)。これは「一度JPEGだった画像」を見分ける診断用。
+    return { ox: (8 - bx.k) & 7, oy: (8 - by.k) & 7, conf: Math.min(bx.conf, by.conf) };
+  };
+  // z（今の推定に渦をかけた画像）の輝度を、入力 JPEG の量子化区間へ射影したものを返す（色は輝度差を足して保つ）
+  E.jpegProject = function (z, yRef, info, off, reg) {
+    const { w, h, c } = z, out = E.cloneImg(z), q = info.qLuma, bz = new Float64Array(64), by = new Float64Array(64), Fz = new Float64Array(64), Fy = new Float64Array(64), d = new Float64Array(64);
+    if (c !== 3) return out;
+    const gx0 = (off.ox ? 8 - off.ox : 0), gy0 = (off.oy ? 8 - off.oy : 0);
+    const bxa = Math.max(gx0, gx0 + Math.floor((reg.x0 - gx0) / 8) * 8), bya = Math.max(gy0, gy0 + Math.floor((reg.y0 - gy0) / 8) * 8);
+    for (let Y0 = bya; Y0 + 8 <= Math.min(h, reg.y1 + 8); Y0 += 8) for (let X0 = bxa; X0 + 8 <= Math.min(w, reg.x1 + 8); X0 += 8) {
+      for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) { const o = ((Y0 + j) * w + X0 + i) * 3; bz[j * 8 + i] = lumaAt(z.data, o) - 128; by[j * 8 + i] = lumaAt(yRef.data, o) - 128; }
+      E.dct8x8(bz, Fz); E.dct8x8(by, Fy);
+      let changed = false;
+      for (let k = 0; k < 64; k++) {
+        const qk = q[k], n = Math.round(Fy[k] / qk), lo = (n - 0.5) * qk, hi = (n + 0.5) * qk, v = Math.min(hi, Math.max(lo, Fz[k]));
+        d[k] = v - Fz[k]; if (d[k] !== 0) changed = true;
+      }
+      if (!changed) continue;
+      E.idct8x8(d, bz);
+      for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) { const o = ((Y0 + j) * w + X0 + i) * 3, dv = bz[j * 8 + i]; out.data[o] += dv; out.data[o + 1] += dv; out.data[o + 2] += dv; }
+    }
+    return out;
   };
 
   // ===================== metrics =====================

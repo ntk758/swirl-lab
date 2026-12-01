@@ -17,7 +17,8 @@ export function pick(all, { subset, bases }) {
 export async function estimateWith(engine, y, opts = {}) {
   if (engine === 'legacy') return E.toPixel(legacyEstimate(legacyGray(y, 140), legacyGray(y, 280)), y.w, y.h);
   const res = await E.estimate(y, { autoCenter: true, ...opts });
-  return res.noSwirl ? null : res.cands[0].p;
+  estimateWith.last = res;
+  return res.cands[0] ? res.cands[0].p : null;
 }
 export async function evalRow(row, engine, { hq = false, jpegBytes = true } = {}) {
   const y = await loadImg(row.file), o = await loadImg(row.orig), t = truthParams(row, y.w, y.h), m = disk(y.w, y.h, t);
@@ -26,9 +27,10 @@ export async function evalRow(row, engine, { hq = false, jpegBytes = true } = {}
   const t0 = Date.now(); const p = await estimateWith(engine, y); out.sec = (Date.now() - t0) / 1000;
   out.est = p ? { model: p.model, A: p.A, xn: p.cx / (y.w - 1), yn: p.cy / (y.h - 1), rn: p.R / Math.min(y.w, y.h) } : null;
   out.estSimple = p ? E.psnr(o, E.warp(y, p, -1, 'bilinear').img, m) : E.psnr(o, y, m);
+  if (engine !== 'legacy' && estimateWith.last) { const L = estimateWith.last; out.noSwirl = L.noSwirl; out.cues = L.cands[0]?.cues; out.cands = L.cands.map(c => ({ np: { ...c.np, knots: c.np.knots ? Array.from(c.np.knots) : undefined }, cues: c.cues, score: c.score, psnr: E.psnr(o, E.warp(y, c.p, -1, 'bilinear').img, m) })); }
   if (hq && E.reconstruct) {
     const jp = row.jpeg && jpegBytes && E.parseJpeg ? E.parseJpeg(fileBytes(row.file)) : null;
-    const jopt = jp ? { info: jp, offset: E.gridOffset(y) } : undefined;
+    const jopt = jp ? { info: jp, offset: { ox: 0, oy: 0 } } : undefined;
     out.truthHQ = E.psnr(o, E.reconstruct(y, t, { jpeg: jopt }).x, m);
     if (row.jpeg && jopt) out.truthHQnoJ = E.psnr(o, E.reconstruct(y, t, {}).x, m);
     if (p) out.estHQ = E.psnr(o, E.reconstruct(y, p, { jpeg: jopt }).x, m);
@@ -39,10 +41,11 @@ const med = a => { const s = [...a].sort((x, y) => x - y); return s.length ? (s.
 export function summarize(res, title) {
   const groups = {};
   for (const r of res) for (const k of [`model=${r.model}`, `jpeg=${r.jpeg ?? 'none'}`, `split=${TUNE.includes(r.base) ? 'tune' : 'report'}`, 'all']) (groups[k] ||= []).push(r);
-  let s = `\n### ${title}\n\n| group | n | within −0.5dB of truth | median truth simple | median est simple |${res[0]?.truthHQ != null ? ' median HQ−simple (truth) | median est HQ |' : ''} median sec |\n|---|---|---|---|---|${res[0]?.truthHQ != null ? '---|---|' : ''}---|\n`;
+  let s = `\n### ${title}\n\n| group | n | within −0.5dB of truth | within −3dB | within −6dB | no-swirl flagged | median truth simple | median est simple |${res[0]?.truthHQ != null ? ' median HQ−simple (truth) | median est HQ |' : ''} median sec |\n|---|---|---|---|---|---|---|---|${res[0]?.truthHQ != null ? '---|---|' : ''}---|\n`;
   for (const [k, g] of Object.entries(groups)) {
     const ok = g.filter(r => r.estSimple >= r.truthSimple - 0.5).length;
-    s += `| ${k} | ${g.length} | ${(100 * ok / g.length).toFixed(0)}% | ${med(g.map(r => r.truthSimple)).toFixed(2)} | ${med(g.map(r => r.estSimple)).toFixed(2)} |`;
+    const pc = th => (100 * g.filter(r => r.estSimple >= r.truthSimple - th).length / g.length).toFixed(0) + '%';
+    s += `| ${k} | ${g.length} | ${(100 * ok / g.length).toFixed(0)}% | ${pc(3)} | ${pc(6)} | ${g.filter(r => r.noSwirl).length} | ${med(g.map(r => r.truthSimple)).toFixed(2)} | ${med(g.map(r => r.estSimple)).toFixed(2)} |`;
     if (res[0]?.truthHQ != null) s += ` ${med(g.map(r => r.truthHQ - r.truthSimple)).toFixed(2)} | ${med(g.filter(r => r.estHQ != null).map(r => r.estHQ)).toFixed(2)} |`;
     s += ` ${med(g.map(r => r.sec)).toFixed(1)} |\n`;
   }
