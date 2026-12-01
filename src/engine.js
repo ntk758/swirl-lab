@@ -750,18 +750,22 @@
     return out;
   }
   E.RECON = { iters: 60, lambda: 1, huber: 4, jStart: 20, jEvery: 10 };
-  E.reconstruct = function (y, p, opts = {}) {
-    const { kernel = 'bilinear', iters = E.RECON.iters, lambda = E.RECON.lambda, huber = E.RECON.huber, jpeg, onProgress } = opts;
+  // 反復の準備（CPU/GPU 共通）: データとして使える画素 m、被覆率 cov、初期値 x（単純な逆変換＋穴埋め）、刻み tau
+  E.reconInit = function (y, p, opts = {}) {
+    const { kernel = 'bilinear', lambda = E.RECON.lambda, huber = E.RECON.huber } = opts;
     const { w, h, c } = y, reg = E.reconRegion(p, w, h), { x0, y0, x1, y1 } = reg;
     const m = E.validMask(p, w, h, kernel, reg), cov = E.opB({ w, h, c: 1, data: m }, p, kernel, reg).data;
-    // 初期値: 単純な逆変換。写っていない画素は周囲から埋める
-    let x = E.warp(y, p, -1, kernel, undefined, reg).img;
+    const x = E.warp(y, p, -1, kernel, undefined, reg).img;
     const wt = new Float32Array(w * h).fill(1);
     let holes = false;
     for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx, cv = cov[i]; if (cv < 0.5) { wt[i] = cv < 0.1 ? 0 : cv; holes = true; } }
     if (holes) { const f = E.pushPullFill(x, wt); for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx; if (wt[i] < 1) for (let k = 0; k < c; k++) x.data[i * c + k] = f.data[i * c + k]; } }
     let covMax = 1; for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) covMax = Math.max(covMax, cov[yy * w + xx]);
-    const tau = 1 / (covMax + 8 * lambda / huber);
+    return { reg, m, cov, x, tau: 1 / (covMax + 8 * lambda / huber) };
+  };
+  E.reconstruct = function (y, p, opts = {}) {
+    const { kernel = 'bilinear', iters = E.RECON.iters, lambda = E.RECON.lambda, huber = E.RECON.huber, jpeg, onProgress } = opts;
+    const { w, h, c } = y, { reg, m, cov, x, tau } = E.reconInit(y, p, opts), { x0, y0, x1, y1 } = reg;
     let z = E.cloneImg(x), yEff = y; const betas = E.fistaBetas(iters);
     const Az = E.newImg(w, h, c), r = E.newImg(w, h, c), g = E.newImg(w, h, c), tv = new Float32Array(w * h * c), xNew = E.cloneImg(x);
     for (let it = 0; it < iters; it++) {
