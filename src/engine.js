@@ -72,7 +72,7 @@
   E.makeFree = function (R, increments, sign) {
     const k = new Float64Array(NK + 1);
     for (let i = NK - 1; i >= 0; i--) k[i] = k[i + 1] + Math.abs(increments[i] || 0);
-    if (sign < 0) for (let i = 0; i <= NK; i++) k[i] = -k[i];
+    if (sign < 0) for (let i = 0; i <= NK; i++) k[i] = -k[i] || 0;
     return k;
   };
   E.freeKnotsFrom = function (p) {
@@ -386,6 +386,97 @@
     const [xs, fv] = patternSearch([Math.log(A), rn, xn, yn], v, [0.2, 0.04, 0.01, 0.01], [0.01, 0.002, 0.0008, 0.0008],
       t => t[1] < 0.03 || t[1] > 1.2 ? Infinity : ev(Math.exp(t[0]), clamp(t[2], 0, 1), clamp(t[3], 0, 1), t[1], k));
     return { model, A: sign * Math.exp(xs[0]), rn: xs[1], xn: clamp(xs[2], 0, 1), yn: clamp(xs[3], 0, 1), k, c1: fv };
+  };
+
+  // ===================== free-form profile =====================
+  // 輪ごとの角度ずれ: 隣り合う輪の円周方向の微分信号を相互相関し、ずれ δ_i = a(ρ_i) − a(ρ_{i+1}) を求める。
+  E.ringShifts = function (prep, xn, yn, rMaxN, { nTheta = 512, step = 1.5 } = {}) {
+    const { w, h, co } = prep, cx = xn * (w - 1), cy = yn * (h - 1), Rmax = rMaxN * prep.m;
+    const nR = Math.max(4, Math.floor(Rmax / step)), rho = new Float64Array(nR), shift = new Float64Array(nR), weight = new Float64Array(nR);
+    const S = nTheta >> 3, cosT = new Float64Array(nTheta), sinT = new Float64Array(nTheta);
+    for (let j = 0; j < nTheta; j++) { cosT[j] = Math.cos(2 * Math.PI * j / nTheta); sinT[j] = Math.sin(2 * Math.PI * j / nTheta); }
+    const ring = r => {
+      const v = new Float64Array(nTheta), ok = new Uint8Array(nTheta);
+      for (let j = 0; j < nTheta; j++) { const x = cx + r * cosT[j], y = cy + r * sinT[j]; ok[j] = x >= 0 && y >= 0 && x <= w - 1 && y <= h - 1 ? 1 : 0; v[j] = bsample(co, w, h, x, y); }
+      const d = new Float64Array(nTheta);
+      let mean = 0, cnt = 0;
+      for (let j = 0; j < nTheta; j++) { const a = (j + 1) % nTheta, b = (j + nTheta - 1) % nTheta; if (ok[j] && ok[a] && ok[b]) { d[j] = v[a] - v[b]; mean += d[j]; cnt++; } else ok[j] = 0; }
+      mean /= Math.max(1, cnt);
+      let nn = 0; for (let j = 0; j < nTheta; j++) { if (ok[j]) { d[j] -= mean; nn += d[j] * d[j]; } else d[j] = 0; }
+      return { d, ok, energy: nn, cnt };
+    };
+    let prev = ring(step * 0.5 + 1);
+    for (let i = 0; i < nR; i++) {
+      const r = step * (i + 1) + 1, cur = ring(r);
+      rho[i] = r - step / 2;
+      const C = new Float64Array(2 * S + 1);
+      let best = -Infinity, bi = S;
+      for (let s = -S; s <= S; s++) {
+        let c = 0;
+        for (let j = 0; j < nTheta; j++) c += prev.d[j] * cur.d[(j + s + nTheta) % nTheta];
+        C[s + S] = c; if (c > best) { best = c; bi = s + S; }
+      }
+      let sub = 0;
+      if (bi > 0 && bi < 2 * S) { const l = C[bi - 1], m = C[bi], rr = C[bi + 1], den = l - 2 * m + rr; if (den < 0) sub = 0.5 * (l - rr) / den; }
+      shift[i] = (bi - S + sub) * 2 * Math.PI / nTheta;
+      const norm = Math.sqrt(prev.energy * cur.energy) + 1e-12, frac = Math.min(prev.cnt, cur.cnt) / nTheta;
+      weight[i] = Math.max(0, best / norm) * frac;
+      prev = cur;
+    }
+    return { rho, shift, weight };
+  };
+  // 外側（ずれ0）から内側へ積算して a(ρ) を得る。重みの低い輪は前後の重み付き平均で置き換える。
+  E.integrateShifts = function ({ shift, weight }) {
+    const n = shift.length, sm = new Float64Array(n), a = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      let s = 0, ws = 0;
+      for (let j = Math.max(0, i - 2); j <= Math.min(n - 1, i + 2); j++) { const wj = weight[j] * weight[j]; s += wj * shift[j]; ws += wj; }
+      sm[i] = ws > 1e-9 ? s / ws : 0;
+    }
+    let acc = 0;
+    for (let i = n - 1; i >= 0; i--) { acc += sm[i]; a[i] = acc; }
+    return a;
+  };
+
+  // 自由カーブの当てはめ。init はパラメトリック推定の結果（NParams）。
+  E.fitFree = function (prep, init) {
+    const sign = Math.sign(init.A) || 1, k = init.k || 1;
+    const rn = init.model === 'exp' ? Math.min(1.2, init.rn * 1.1) : init.rn;
+    const R = rn * prep.m;
+    const ev = (knots, xn, yn, r = rn) => E.objectiveC1(prep, { model: 'free', A: knots[0], knots, xn, yn, rn: r, k });
+    const toInc = kn => Array.from({ length: NK }, (_, i) => Math.abs(kn[i]) - Math.abs(kn[i + 1]));
+    // 候補1: パラメトリック結果をそのまま節点化
+    const pPix = E.toPixel({ ...init, rn: init.rn }, prep.w, prep.h);
+    const k1 = new Float64Array(NK + 1);
+    for (let i = 0; i < NK; i++) k1[i] = E.angleAt(pPix, R * i / NK);
+    // 候補2: 輪の相関から（k=1 の時のみ）
+    let start = k1, fs = ev(k1, init.xn, init.yn);
+    if (k === 1) {
+      const rs = E.ringShifts(prep, init.xn, init.yn, Math.min(rn * 1.15, 1.2), {}), a = E.integrateShifts(rs);
+      const k2 = new Float64Array(NK + 1);
+      for (let i = 0; i < NK; i++) {
+        const r = R * i / NK; let j = 0; while (j < rs.rho.length - 1 && rs.rho[j + 1] < r) j++;
+        const t = rs.rho.length > 1 ? clamp((r - rs.rho[j]) / (rs.rho[Math.min(j + 1, rs.rho.length - 1)] - rs.rho[j] || 1), 0, 1) : 0;
+        k2[i] = sign * Math.max(0, sign * (a[j] + (a[Math.min(j + 1, a.length - 1)] - a[j]) * t));
+      }
+      for (let i = NK - 1; i >= 0; i--) if (Math.abs(k2[i]) < Math.abs(k2[i + 1])) k2[i] = k2[i + 1]; // 単調化（内側ほど大きい）
+      const f2 = ev(k2, init.xn, init.yn);
+      if (f2 < fs) { start = k2; fs = f2; }
+    }
+    // 増分（非負）の座標降下
+    let inc = toInc(start), xn = init.xn, yn = init.yn, r = rn;
+    const build = (ic) => E.makeFree(r * prep.m, ic, sign);
+    for (let sweep = 0; sweep < 2; sweep++) {
+      for (let i = 0; i < NK; i++) {
+        const base = inc[i], tries = base > 1e-6 ? [0, base * 0.5, base * 0.8, base * 1.25, base * 2] : [0.02, 0.08, 0.2];
+        for (const t of tries) { const ic = inc.slice(); ic[i] = t; const v = ev(build(ic), xn, yn, r); if (v < fs) { fs = v; inc = ic; } }
+      }
+      for (const sc of [0.9, 1.1]) { const ic = inc.map(v => v * sc); const v = ev(build(ic), xn, yn, r); if (v < fs) { fs = v; inc = ic; } }
+      for (const rs of [0.92, 1.08]) { const v = ev(build(inc), xn, yn, r * rs); if (v < fs) { fs = v; r *= rs; } }
+      for (const [dx, dy] of [[.006, 0], [-.006, 0], [0, .006], [0, -.006]]) { const v = ev(build(inc), clamp(xn + dx, 0, 1), clamp(yn + dy, 0, 1), r); if (v < fs) { fs = v; xn = clamp(xn + dx, 0, 1); yn = clamp(yn + dy, 0, 1); } }
+    }
+    const knots = build(inc);
+    return { model: 'free', A: knots[0], knots, xn, yn, rn: r, k, c1: fs };
   };
 
   // ===================== metrics =====================
