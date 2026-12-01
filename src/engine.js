@@ -161,6 +161,233 @@
     return { img: out, valid };
   };
 
+  // ===================== pyramid & prep =====================
+  const linspace = (a, b, n) => Array.from({ length: n }, (_, i) => n === 1 ? a : a + (b - a) * i / (n - 1));
+  const geomspace = (a, b, n) => linspace(Math.log(a), Math.log(b), n).map(Math.exp);
+  const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+  E.linspace = linspace; E.geomspace = geomspace;
+
+  // 面積平均による1軸の縮小重み
+  function areaWeights(n, N) {
+    const s = n / N, out = [];
+    for (let o = 0; o < N; o++) {
+      const a = o * s, b = (o + 1) * s, idx = [], wt = [];
+      for (let i = Math.floor(a); i < Math.min(n, Math.ceil(b)); i++) { const ov = Math.min(b, i + 1) - Math.max(a, i); if (ov > 1e-9) { idx.push(i); wt.push(ov / s); } }
+      out.push([idx, wt]);
+    }
+    return out;
+  }
+  function resizeGray(g, w, h, W, H) {
+    const ax = areaWeights(w, W), ay = areaWeights(h, H), tmp = new Float32Array(W * h), out = new Float32Array(W * H);
+    for (let y = 0; y < h; y++) for (let x = 0; x < W; x++) { const [ix, wx] = ax[x]; let v = 0; for (let t = 0; t < ix.length; t++) v += wx[t] * g[y * w + ix[t]]; tmp[y * W + x] = v; }
+    for (let y = 0; y < H; y++) { const [iy, wy] = ay[y]; for (let x = 0; x < W; x++) { let v = 0; for (let t = 0; t < iy.length; t++) v += wy[t] * tmp[iy[t] * W + x]; out[y * W + x] = v; } }
+    return out;
+  }
+  E.toGray = function (img) {
+    const n = img.w * img.h, g = new Float32Array(n), d = img.data;
+    if (img.c === 1) for (let i = 0; i < n; i++) g[i] = d[i] / 255;
+    else for (let i = 0; i < n; i++) g[i] = (0.299 * d[i * 3] + 0.587 * d[i * 3 + 1] + 0.114 * d[i * 3 + 2]) / 255;
+    return { w: img.w, h: img.h, data: g };
+  };
+  E.grayPyramid = function (img, sides) {
+    const g = E.toGray(img);
+    return sides.map(L => {
+      const sc = Math.min(1, L / Math.max(img.w, img.h));
+      const W = Math.max(8, Math.round(img.w * sc)), H = Math.max(8, Math.round(img.h * sc));
+      return W === img.w && H === img.h ? { w: W, h: H, data: Float32Array.from(g.data) } : { w: W, h: H, data: resizeGray(g.data, img.w, img.h, W, H) };
+    });
+  };
+
+  // 3次Bスプライン補間の前処理（鏡映境界）
+  function prefilter(g, w, h) {
+    const c = Float32Array.from(g), z = Math.sqrt(3) - 2;
+    const run = (off, stride, n) => {
+      if (n < 2) return;
+      for (let k = 0; k < n; k++) c[off + k * stride] *= 6;
+      let sum = c[off], zn = z;
+      for (let k = 1; k < Math.min(n, 12); k++) { sum += zn * c[off + k * stride]; zn *= z; }
+      c[off] = sum;
+      for (let k = 1; k < n; k++) c[off + k * stride] += z * c[off + (k - 1) * stride];
+      c[off + (n - 1) * stride] = (z / (z * z - 1)) * (c[off + (n - 1) * stride] + z * c[off + (n - 2) * stride]);
+      for (let k = n - 2; k >= 0; k--) c[off + k * stride] = z * (c[off + (k + 1) * stride] - c[off + k * stride]);
+    };
+    for (let y = 0; y < h; y++) run(y * w, 1, w);
+    for (let x = 0; x < w; x++) run(x, w, h);
+    return c;
+  }
+  const bx = [0, 0, 0, 0], by = [0, 0, 0, 0];
+  function bw4(t, o) { const t2 = t * t, t3 = t2 * t, u = 1 - t; o[0] = u * u * u / 6; o[1] = (3 * t3 - 6 * t2 + 4) / 6; o[2] = (-3 * t3 + 3 * t2 + 3 * t + 1) / 6; o[3] = t3 / 6; }
+  function mir(i, n) { if (n < 2) return 0; const p = 2 * n - 2; i = ((i % p) + p) % p; return i < n ? i : p - i; }
+  function bsample(c, w, h, sx, sy) {
+    const x1 = Math.floor(sx), y1 = Math.floor(sy); bw4(sx - x1, bx); bw4(sy - y1, by);
+    let v = 0;
+    if (x1 >= 1 && y1 >= 1 && x1 < w - 2 && y1 < h - 2) {
+      for (let j = 0; j < 4; j++) { const r0 = (y1 - 1 + j) * w + x1 - 1; v += by[j] * (bx[0] * c[r0] + bx[1] * c[r0 + 1] + bx[2] * c[r0 + 2] + bx[3] * c[r0 + 3]); }
+      return v;
+    }
+    for (let j = 0; j < 4; j++) { const yy = mir(y1 - 1 + j, h) * w; let r = 0; for (let i = 0; i < 4; i++) r += bx[i] * c[yy + mir(x1 - 1 + i, w)]; v += by[j] * r; }
+    return v;
+  }
+  E.bsample = bsample;
+
+  function gaussBlur(g, w, h, sigma) {
+    const r = Math.ceil(3 * sigma), k = [], tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+    let s = 0; for (let i = -r; i <= r; i++) { const v = Math.exp(-i * i / (2 * sigma * sigma)); k.push(v); s += v; }
+    for (let i = 0; i < k.length; i++) k[i] /= s;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let v = 0; for (let i = -r; i <= r; i++) v += k[i + r] * g[y * w + mir(x + i, w)]; tmp[y * w + x] = v; }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let v = 0; for (let i = -r; i <= r; i++) v += k[i + r] * tmp[mir(y + i, h) * w + x]; out[y * w + x] = v; }
+    return out;
+  }
+  E.gaussBlur = gaussBlur;
+  E.prepare = function (gray, { blur = 0 } = {}) {
+    const { w, h } = gray, g = blur > 0 ? gaussBlur(gray.data, w, h, blur) : gray.data, co = prefilter(g, w, h), G = new Float64Array(w * h);
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x; G[i] = Math.hypot(g[i + 1] - g[i - 1], g[i + w] - g[i - w]); }
+    const I = new Float64Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) { let rs = 0; for (let x = 0; x < w; x++) { rs += G[y * w + x]; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + rs; } }
+    const rect = (x0, y0, x1, y1) => I[y1 * (w + 1) + x1] - I[y0 * (w + 1) + x1] - I[y1 * (w + 1) + x0] + I[y0 * (w + 1) + x0];
+    return { w, h, m: Math.min(w, h), g, co, rect, total: rect(0, 0, w, h) + 1e-12, buf: new Float32Array(w * h), evals: 0 };
+  };
+
+  // 戻した画像を box 内だけ作る（box 外は入力そのまま）。戻り値 {bx0,by0,bw,bh,buf}
+  function unswirlBox(prep, p, x0, y0, x1, y1) {
+    const { w, h, co, buf } = prep, f = E.profile(p), k = p.k || 1, cx = p.cx, cy = p.cy, bw = x1 - x0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const dx = x - cx, dy = (y - cy) * k, a = f(Math.hypot(dx, dy)), cs = Math.cos(a), sn = Math.sin(a);
+      buf[(y - y0) * bw + x - x0] = bsample(co, w, h, cx + cs * dx + sn * dy, cy + (cs * dy - sn * dx) / k);
+    }
+    return buf;
+  }
+  E.unswirlGray = function (prep, np) {
+    const p = E.toPixel(np, prep.w, prep.h), out = new Float32Array(prep.w * prep.h);
+    unswirlBox(prep, p, 0, 0, prep.w, prep.h); out.set(prep.buf.subarray(0, prep.w * prep.h));
+    return { w: prep.w, h: prep.h, data: out };
+  };
+  function boxOf(prep, p) {
+    const ext = E.extent(p) + 2, k = p.k || 1;
+    return [Math.max(1, Math.floor(p.cx - ext)), Math.max(1, Math.floor(p.cy - ext / k)), Math.min(prep.w - 1, Math.ceil(p.cx + ext) + 1), Math.min(prep.h - 1, Math.ceil(p.cy + ext / k) + 1)];
+  }
+  // C1: 戻した画像全体の輪郭量（勾配の大きさの合計）の、無変換に対する比。小さいほど渦が取れている。
+  E.objectiveC1 = function (prep, np) {
+    prep.evals++;
+    const p = E.toPixel(np, prep.w, prep.h), [x0, y0, x1, y1] = boxOf(prep, p);
+    if (x1 <= x0 || y1 <= y0) return 1;
+    const ox = x0 - 1, oy = y0 - 1, bw = x1 - x0 + 2, bh = y1 - y0 + 2;
+    const buf = unswirlBox(prep, p, ox, oy, ox + bw, oy + bh);
+    let sum = 0;
+    for (let j = 1; j < bh - 1; j++) for (let i = 1; i < bw - 1; i++) { const q = j * bw + i; sum += Math.hypot(buf[q + 1] - buf[q - 1], buf[q + bw] - buf[q - bw]); }
+    return (prep.total - prep.rect(x0, y0, x1, y1) + sum) / prep.total;
+  };
+
+  // 中心らしさ: 戻す向き(−s0)と強める向き(+s0)に回した時の輪郭量の差。どちら回りでも中心で大きくなる。
+  // 中心らしさ: その点を中心に半径R内を「戻す向き/強める向き」に回し、輪郭量が無変換より減る割合（負ほど中心らしい）。
+  // 渦のない場所はどちらに回しても輪郭が増えるので正になる。平坦な所は tau で抑え、画像外を参照する画素は使わない。
+  E.centerScore = function (prep, xn, yn, rn, s0, shape) {
+    const { w, h, co, g } = prep, cx = xn * (w - 1), cy = yn * (h - 1), R = rn * prep.m;
+    const f = E.profile({ model: shape, A: s0, R }), x0 = Math.floor(cx - R) - 1, y0 = Math.floor(cy - R) - 1, bw = Math.ceil(2 * R) + 4;
+    const A = new Float32Array(bw * bw), B = new Float32Array(bw * bw), ok = new Uint8Array(bw * bw);
+    const inF = (x, y) => x >= 0 && y >= 0 && x <= w - 1 && y <= h - 1;
+    for (let j = 0; j < bw; j++) for (let i = 0; i < bw; i++) {
+      const dx = x0 + i - cx, dy = y0 + j - cy, q = j * bw + i;
+      if (dx * dx + dy * dy > (R + 2) * (R + 2)) continue;
+      const a = f(Math.hypot(dx, dy)), cs = Math.cos(a), sn = Math.sin(a);
+      const ax = cx + cs * dx + sn * dy, ay = cy + cs * dy - sn * dx, bxx = cx + cs * dx - sn * dy, byy = cy + sn * dx + cs * dy;
+      ok[q] = inF(x0 + i, y0 + j) && inF(ax, ay) && inF(bxx, byy) ? 1 : 0;
+      if (ok[q]) { A[q] = bsample(co, w, h, ax, ay); B[q] = bsample(co, w, h, bxx, byy); }
+    }
+    let a = 0, b = 0, c0 = 0, n = 0, all = 0;
+    for (let j = 1; j < bw - 1; j++) for (let i = 1; i < bw - 1; i++) {
+      const dx = x0 + i - cx, dy = y0 + j - cy;
+      if (dx * dx + dy * dy >= R * R) continue;
+      all++;
+      const q = j * bw + i, X = x0 + i, Y = y0 + j;
+      if (!(ok[q] && ok[q + 1] && ok[q - 1] && ok[q + bw] && ok[q - bw]) || X < 1 || Y < 1 || X >= w - 1 || Y >= h - 1) continue;
+      const gi = Y * w + X;
+      a += Math.hypot(A[q + 1] - A[q - 1], A[q + bw] - A[q - bw]); b += Math.hypot(B[q + 1] - B[q - 1], B[q + bw] - B[q - bw]);
+      c0 += Math.hypot(g[gi + 1] - g[gi - 1], g[gi + w] - g[gi - w]); n++;
+    }
+    if (!all || n < 0.5 * all || c0 < CS.gate * n) return Infinity;
+    return (Math.min(a, b) - c0) / (c0 + CS.tau * n);
+  };
+  const CS = { tau: 0.03, gate: 0.01, exp: [6, 20], lin: [1.5, 5], radii: [.15, .25, .35, .45], grid: 16, px: 32, blur: 1.5 };
+  E.CS = CS;
+
+  // 中心探索用の準備: 半径ごとに「その半径がおよそ CS.px 画素になる縮小画像」を用意する（計算量を半径によらず一定に）
+  E.centerPrep = function (gray) {
+    const m = Math.min(gray.w, gray.h), levels = new Map();
+    for (const rn of CS.radii) {
+      const sc = Math.min(1, CS.px / (rn * m)), W = Math.max(16, Math.round(gray.w * sc)), H = Math.max(16, Math.round(gray.h * sc));
+      const key = W + 'x' + H;
+      if (!levels.has(key)) levels.set(key, E.prepare(W === gray.w && H === gray.h ? gray : { w: W, h: H, data: resizeGray(gray.data, gray.w, gray.h, W, H) }, { blur: CS.blur }));
+      levels.set(rn, levels.get(key));
+    }
+    return { levels };
+  };
+  E.findCenters = function (cp, { K = 4, region } = {}) {
+    const G = CS.grid, n = region ? 11 : G, sp = region ? .3 : .92;
+    const X = region ? linspace(clamp(region.xn - .15, .02, .98), clamp(region.xn + .15, .02, .98), n) : linspace(.04, .96, n);
+    const Y = region ? linspace(clamp(region.yn - .15, .02, .98), clamp(region.yn + .15, .02, .98), n) : linspace(.04, .96, n);
+    const score = (x, y) => {
+      let v = Infinity, br = .3;
+      for (const r of CS.radii) {
+        const prep = cp.levels.get(r);
+        for (const s0 of CS.exp) { const d = E.centerScore(prep, x, y, r, s0, 'exp'); if (d < v) { v = d; br = r; } }
+        for (const s0 of CS.lin) { const d = E.centerScore(prep, x, y, r, s0, 'lin'); if (d < v) { v = d; br = r; } }
+      }
+      return [v, x, y, br];
+    };
+    const scored = [];
+    for (const x of X) for (const y of Y) scored.push(score(x, y));
+    scored.sort((a, b) => a[0] - b[0]);
+    const picks = [], step = sp / (n - 1);
+    for (const p of scored) {
+      if (!isFinite(p[0]) || p[0] >= 0) break;
+      if (picks.every(q => Math.hypot(q[1] - p[1], q[2] - p[2]) > .12)) picks.push(p);
+      if (picks.length >= K) break;
+    }
+    return picks.map(p => {
+      let b = p;
+      for (const dx of [-step / 2, 0, step / 2]) for (const dy of [-step / 2, 0, step / 2]) {
+        if (!dx && !dy) continue;
+        const t = score(clamp(p[1] + dx, 0, 1), clamp(p[2] + dy, 0, 1)); if (t[0] < b[0]) b = t;
+      }
+      return { xn: b[1], yn: b[2], rn: b[3], score: b[0] };
+    }).sort((a, b) => a.score - b.score);
+  };
+
+  // パターン探索（Hooke–Jeeves の簡易版）。vars: 初期値配列, steps/mins: 刻み, f: 配列→値
+  function patternSearch(x, fx, steps, mins, f, maxEval = 160) {
+    let n = 0; steps = steps.slice();
+    while (n < maxEval && steps.some((s, i) => s > mins[i])) {
+      let improved = false;
+      for (let i = 0; i < x.length; i++) {
+        if (steps[i] <= mins[i]) continue;
+        for (const d of [1, -1]) {
+          const t = x.slice(); t[i] += d * steps[i]; const v = f(t); n++;
+          if (v < fx) { x = t; fx = v; improved = true; break; }
+        }
+      }
+      if (!improved) steps = steps.map(s => s / 2);
+    }
+    return [x, fx];
+  }
+  E.patternSearch = patternSearch;
+
+  E.fitParametric = function (prep, cand, model, sign) {
+    const { w, h } = prep, Ag = model === 'exp' ? geomspace(0.5, 200, 18) : geomspace(0.2, 40, 18), Rg = linspace(0.06, 0.9, 12);
+    const ks = model === 'quad' ? [...new Set([1, w / h, h / w])] : [1];
+    const ev = (A, xn, yn, rn, k) => E.objectiveC1(prep, { model, A: sign * A, xn, yn, rn, k });
+    let best = [Infinity];
+    for (const k of ks) for (const A of Ag) for (const rn of Rg) { const v = ev(A, cand.xn, cand.yn, rn, k); if (v < best[0]) best = [v, A, cand.xn, cand.yn, rn, k]; }
+    let [v, A, xn, yn, rn, k] = best;
+    for (const x of linspace(xn - .03, xn + .03, 7)) for (const y of linspace(yn - .03, yn + .03, 7)) {
+      const t = ev(A, clamp(x, 0, 1), clamp(y, 0, 1), rn, k); if (t < v) { v = t; best = [t, A, clamp(x, 0, 1), clamp(y, 0, 1), rn, k]; }
+    }
+    [v, A, xn, yn, rn, k] = best;
+    const [xs, fv] = patternSearch([Math.log(A), rn, xn, yn], v, [0.2, 0.04, 0.01, 0.01], [0.01, 0.002, 0.0008, 0.0008],
+      t => t[1] < 0.03 || t[1] > 1.2 ? Infinity : ev(Math.exp(t[0]), clamp(t[2], 0, 1), clamp(t[3], 0, 1), t[1], k));
+    return { model, A: sign * Math.exp(xs[0]), rn: xs[1], xn: clamp(xs[2], 0, 1), yn: clamp(xs[3], 0, 1), k, c1: fv };
+  };
+
   // ===================== metrics =====================
   E.psnr = function (a, b, mask) {
     const c = a.c, n = a.w * a.h;
