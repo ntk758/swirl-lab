@@ -571,7 +571,7 @@
     const c3 = (ringResidual(rprep, np.xn, np.yn, rn) + eps3) / (ringResidual(prep, np.xn, np.yn, rn) + eps3);
     return { c1, c1local, c2, c3 };
   };
-  const WEIGHTS = { c2: 0.25, c3: 0.25, freeMargin: 0.003, noSwirl: 0.95, c3veto: 1.0 };
+  const WEIGHTS = { c2: 0, c3: 0.25, freeMargin: 0.001, noSwirl: 0.95, c3veto: 1.0 }; // 重みは bench/finalize.mjs の掃引（調整用写真のみ）で決定
   E.WEIGHTS = WEIGHTS;
   E.scoreOf = (cues, W = WEIGHTS) => cues.c1 + W.c2 * cues.c2 + W.c3 * cues.c3;
   // 順位付け。自由カーブはパラメトリックの上位互換なので、C1（輪郭量）そのもので freeMargin 以上
@@ -716,24 +716,33 @@
   // GPU 用: opB（散布）を「集める」形に並べ替えた表。作業枠 wb の各画素 q へ寄与する (p, 重み) の一覧を
   // p の昇順で持つ（CPU の散布と同じ足し算の順序になる）。浮動小数の加算ブレンドが無い端末（iPhone）でも厳密な転置が使える。
   E.adjointTable = function (p, w, h, kernel, reg, wb) {
-    const f = E.profile(p), k = p.k || 1, W = wb.x1 - wb.x0, H = wb.y1 - wb.y0, n = W * H, taps = kernel === 'bicubic' ? 16 : 4;
-    const cnt = new Int32Array(n + 1), tq = [], tw = [], tp = [];
-    const push = (qx, qy, wt, pl) => { if (wt === 0 || qx < wb.x0 || qy < wb.y0 || qx >= wb.x1 || qy >= wb.y1) return; const q = (qy - wb.y0) * W + qx - wb.x0; cnt[q + 1]++; tq.push(q); tw.push(wt); tp.push(pl); };
-    for (let y = reg.y0; y < reg.y1; y++) for (let x = reg.x0; x < reg.x1; x++) {
-      const dx = x - p.cx, dy = (y - p.cy) * k, a = f(Math.hypot(dx, dy)), cs = Math.cos(a), sn = Math.sin(a);
-      const sx = p.cx + cs * dx - sn * dy, sy = p.cy + (sn * dx + cs * dy) / k, pl = (y - wb.y0) * W + x - wb.x0;
-      if (kernel === 'bicubic') {
-        const x1 = Math.floor(sx), y1 = Math.floor(sy); keys(sx - x1, kw); keys(sy - y1, kv);
-        for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) push(Math.min(w - 1, Math.max(0, x1 - 1 + i)), Math.min(h - 1, Math.max(0, y1 - 1 + j)), kv[j] * kw[i], pl);
-      } else {
-        const cx = Math.min(Math.max(sx, 0), w - 1), cy = Math.min(Math.max(sy, 0), h - 1), x0 = Math.min(w - 2, Math.floor(cx)), y0 = Math.min(h - 2, Math.floor(cy)), fx = cx - x0, fy = cy - y0;
-        push(x0, y0, (1 - fx) * (1 - fy), pl); push(x0 + 1, y0, fx * (1 - fy), pl); push(x0, y0 + 1, (1 - fx) * fy, pl); push(x0 + 1, y0 + 1, fx * fy, pl);
+    const f = E.profile(p), k = p.k || 1, W = wb.x1 - wb.x0, H = wb.y1 - wb.y0, n = W * H;
+    // 2回走査（1回目で数え、2回目で詰める）。大きな範囲でも一時配列を作らず型付き配列だけで済ませる
+    const start = new Int32Array(n + 1);
+    let idx = null, wt = null, fill = null;
+    const put = (qx, qy, v, pl) => {
+      if (v === 0 || qx < wb.x0 || qy < wb.y0 || qx >= wb.x1 || qy >= wb.y1) return;
+      const q = (qy - wb.y0) * W + qx - wb.x0;
+      if (!idx) start[q + 1]++; else { const d = fill[q]++; idx[d] = pl; wt[d] = v; }
+    };
+    const sweep = () => {
+      for (let y = reg.y0; y < reg.y1; y++) for (let x = reg.x0; x < reg.x1; x++) {
+        const dx = x - p.cx, dy = (y - p.cy) * k, a = f(Math.hypot(dx, dy)), cs = Math.cos(a), sn = Math.sin(a);
+        const sx = p.cx + cs * dx - sn * dy, sy = p.cy + (sn * dx + cs * dy) / k, pl = (y - wb.y0) * W + x - wb.x0;
+        if (kernel === 'bicubic') {
+          const x1 = Math.floor(sx), y1 = Math.floor(sy); keys(sx - x1, kw); keys(sy - y1, kv);
+          for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) put(Math.min(w - 1, Math.max(0, x1 - 1 + i)), Math.min(h - 1, Math.max(0, y1 - 1 + j)), kv[j] * kw[i], pl);
+        } else {
+          const cx = Math.min(Math.max(sx, 0), w - 1), cy = Math.min(Math.max(sy, 0), h - 1), x0 = Math.min(w - 2, Math.floor(cx)), y0 = Math.min(h - 2, Math.floor(cy)), fx = cx - x0, fy = cy - y0;
+          put(x0, y0, (1 - fx) * (1 - fy), pl); put(x0 + 1, y0, fx * (1 - fy), pl); put(x0, y0 + 1, (1 - fx) * fy, pl); put(x0 + 1, y0 + 1, fx * fy, pl);
+        }
       }
-    }
-    for (let i = 0; i < n; i++) cnt[i + 1] += cnt[i];
-    const m = tq.length, idx = new Float32Array(m), wt = new Float32Array(m), fill = cnt.slice(0, n);
-    for (let e = 0; e < m; e++) { const d = fill[tq[e]]++; idx[d] = tp[e]; wt[d] = tw[e]; }
-    return { start: cnt, idx, wt, taps };
+    };
+    sweep();
+    for (let i = 0; i < n; i++) start[i + 1] += start[i];
+    idx = new Float32Array(start[n]); wt = new Float32Array(start[n]); fill = start.slice(0, n);
+    sweep();
+    return { start, idx, wt, taps: kernel === 'bicubic' ? 16 : 4 };
   };
   // 加速の係数列（CPU と GPU で同じものを使う）
   E.fistaBetas = function (n) { const b = []; let t = 1; for (let i = 0; i < n; i++) { const tN = (1 + Math.sqrt(1 + 4 * t * t)) / 2; b.push((t - 1) / tN); t = tN; } return b; };

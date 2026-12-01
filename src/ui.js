@@ -277,11 +277,13 @@
     try {
       const y = await getSwFull(); if (token !== runToken) return;
       const p = undoPixel(y.w, y.h), key = hqKey();
-      let jpeg; const ju = swJpeg ? swJpeg.usable : null;
-      if (swJpeg && ju.ok) jpeg = { info: swJpeg.info, offset: { ox: 0, oy: 0 } };
-      $('jpegNote').innerHTML = !swJpeg ? 'JPEGではない（またはJPEGの情報が読めない）ので、圧縮の制約は使いません。'
-        : ju.ok ? `JPEG（推定品質 ${swJpeg.info.quality}・${swJpeg.info.sampling}）を検出。圧縮の量子化と矛盾しない解に絞り込みます（効果は小さいことが多い）。`
-        : `JPEGですが、${ju.reason}、圧縮の制約は使いません。`;
+      let jpeg; const ju = swJpeg ? swJpeg.usable : null, want = $('useJpeg').checked;
+      if (swJpeg && ju.ok && want) jpeg = { info: swJpeg.info, offset: { ox: 0, oy: 0 } };
+      // 計測（JPEG 64件）では制約あり−なし の中央値 −0.12dB（−1.6〜+1.0）とわずかに逆効果だったので既定はオフ
+      $('jpegNote').innerHTML = !swJpeg ? 'JPEGではない（またはJPEGの情報が読めない）ので、圧縮の制約は使えません。'
+        : !ju.ok ? `JPEGですが、${ju.reason}、圧縮の制約は使えません。`
+        : want ? `JPEG（推定品質 ${swJpeg.info.quality}・${swJpeg.info.sampling}）の量子化と矛盾しない解に絞り込みます。手元の計測では平均するとほぼ効果がなく、画像によっては少し悪化します。`
+        : `JPEG（推定品質 ${swJpeg.info.quality}・${swJpeg.info.sampling}）を検出しました。量子化の制約は、手元の計測で平均 −0.1dB とわずかに逆効果だったため使っていません（上のチェックで試せます）。`;
       const onProgress = f => { if (token === runToken) prog.value = f; };
       let r, engine = 'CPU';
       if (gpu === undefined) gpu = createGpu();

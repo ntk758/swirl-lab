@@ -61,3 +61,27 @@ test('quantization bins contain the pre-compression image', async () => {
   }
   assert.ok(inside / tot > 0.97, `${(100 * inside / tot).toFixed(1)}%`);
 });
+
+test('malformed JPEG never throws or hangs', () => {
+  const good = fileBytes(fixture('astronaut_exp_4_p_q75').file);
+  let s = 12345; const rnd = () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const t0 = Date.now();
+  for (let k = 0; k < 400; k++) {
+    let b;
+    if (k % 3 === 0) b = good.slice(0, Math.floor(rnd() * 700));                       // 途中で切れたファイル
+    else if (k % 3 === 1) { b = good.slice(0, 2000); for (let j = 0; j < 20; j++) b[2 + Math.floor(rnd() * 1990)] = Math.floor(rnd() * 256); } // 壊れたヘッダー
+    else b = Uint8Array.from([0xff, 0xd8, ...Array.from({ length: 300 }, () => Math.floor(rnd() * 256))]); // でたらめ
+    const info = E.parseJpeg(b);
+    assert.ok(info === null || (info.qLuma && info.qLuma.length === 64));
+  }
+  assert.ok(Date.now() - t0 < 5000);
+});
+test('adjoint table uses typed arrays only and matches opB', () => {
+  const p = { model: 'lin', A: 3, R: 20, cx: 25, cy: 20, k: 1 }, w = 50, h = 40, reg = E.reconRegion(p, w, h), wb = { x0: 0, y0: 0, x1: w, y1: h };
+  const t = E.adjointTable(p, w, h, 'bilinear', reg, wb);
+  assert.ok(t.idx instanceof Float32Array && t.wt instanceof Float32Array && t.start instanceof Int32Array);
+  const r = E.newImg(w, h, 1); for (let i = 0; i < w * h; i++) r.data[i] = Math.sin(i * 0.37);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (x < reg.x0 || x >= reg.x1 || y < reg.y0 || y >= reg.y1) r.data[y * w + x] = 0;
+  const B = E.opB(r, p, 'bilinear', reg);
+  for (let q = 0; q < w * h; q++) { let v = 0; for (let e = t.start[q]; e < t.start[q + 1]; e++) v += t.wt[e] * r.data[t.idx[e]]; const qx = q % w, qy = (q / w) | 0; if (qx >= reg.x0 && qx < reg.x1 && qy >= reg.y0 && qy < reg.y1) assert.ok(Math.abs(v - B.data[q]) < 1e-4, `q ${q}`); }
+});

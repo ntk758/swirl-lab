@@ -183,6 +183,7 @@ progress { flex: 1; min-width: 120px; height: 8px; accent-color: var(--accent); 
       <h2>高精度復元</h2>
       <div class="row"><button class="btn primary" id="hqBtn" type="button">高精度復元</button><progress id="hqProg" hidden max="1"></progress><span id="hqEngine" class="badge" hidden></span></div>
       <span class="hint">「この元画像に渦をかけ直すと手元の画像と一致する」元画像を繰り返し計算で求め、加工と逆変換の補間でぼけた細部を取り戻します。渦で画像の外に押し出されて写っていない部分は周囲からなめらかに埋め、信頼度マップで斜線を引きます（模様を描き足すことはしません）。</span>
+      <label class="check"><input id="useJpeg" type="checkbox"> JPEGの量子化の制約も使う（実験的）</label>
       <div id="jpegNote" class="meter" aria-live="polite"></div>
       <div id="hqResult" class="meter" aria-live="polite"></div>
       <div class="row"><button class="btn" id="saveBtn" type="button" disabled>保存用に画像を開く</button></div>
