@@ -69,6 +69,7 @@
     return rho;
   };
 
+  E.freeTangents = knots => tangents(knots);
   E.makeFree = function (R, increments, sign) {
     const k = new Float64Array(NK + 1);
     for (let i = NK - 1; i >= 0; i--) k[i] = k[i + 1] + Math.abs(increments[i] || 0);
@@ -706,6 +707,30 @@
     }
     return { w, h, c, data: up.v };
   };
+  // GPU 用: opB（散布）を「集める」形に並べ替えた表。作業枠 wb の各画素 q へ寄与する (p, 重み) の一覧を
+  // p の昇順で持つ（CPU の散布と同じ足し算の順序になる）。浮動小数の加算ブレンドが無い端末（iPhone）でも厳密な転置が使える。
+  E.adjointTable = function (p, w, h, kernel, reg, wb) {
+    const f = E.profile(p), k = p.k || 1, W = wb.x1 - wb.x0, H = wb.y1 - wb.y0, n = W * H, taps = kernel === 'bicubic' ? 16 : 4;
+    const cnt = new Int32Array(n + 1), tq = [], tw = [], tp = [];
+    const push = (qx, qy, wt, pl) => { if (wt === 0 || qx < wb.x0 || qy < wb.y0 || qx >= wb.x1 || qy >= wb.y1) return; const q = (qy - wb.y0) * W + qx - wb.x0; cnt[q + 1]++; tq.push(q); tw.push(wt); tp.push(pl); };
+    for (let y = reg.y0; y < reg.y1; y++) for (let x = reg.x0; x < reg.x1; x++) {
+      const dx = x - p.cx, dy = (y - p.cy) * k, a = f(Math.hypot(dx, dy)), cs = Math.cos(a), sn = Math.sin(a);
+      const sx = p.cx + cs * dx - sn * dy, sy = p.cy + (sn * dx + cs * dy) / k, pl = (y - wb.y0) * W + x - wb.x0;
+      if (kernel === 'bicubic') {
+        const x1 = Math.floor(sx), y1 = Math.floor(sy); keys(sx - x1, kw); keys(sy - y1, kv);
+        for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) push(Math.min(w - 1, Math.max(0, x1 - 1 + i)), Math.min(h - 1, Math.max(0, y1 - 1 + j)), kv[j] * kw[i], pl);
+      } else {
+        const cx = Math.min(Math.max(sx, 0), w - 1), cy = Math.min(Math.max(sy, 0), h - 1), x0 = Math.min(w - 2, Math.floor(cx)), y0 = Math.min(h - 2, Math.floor(cy)), fx = cx - x0, fy = cy - y0;
+        push(x0, y0, (1 - fx) * (1 - fy), pl); push(x0 + 1, y0, fx * (1 - fy), pl); push(x0, y0 + 1, (1 - fx) * fy, pl); push(x0 + 1, y0 + 1, fx * fy, pl);
+      }
+    }
+    for (let i = 0; i < n; i++) cnt[i + 1] += cnt[i];
+    const m = tq.length, idx = new Float32Array(m), wt = new Float32Array(m), fill = cnt.slice(0, n);
+    for (let e = 0; e < m; e++) { const d = fill[tq[e]]++; idx[d] = tp[e]; wt[d] = tw[e]; }
+    return { start: cnt, idx, wt, taps };
+  };
+  // 加速の係数列（CPU と GPU で同じものを使う）
+  E.fistaBetas = function (n) { const b = []; let t = 1; for (let i = 0; i < n; i++) { const tN = (1 + Math.sqrt(1 + 4 * t * t)) / 2; b.push((t - 1) / tN); t = tN; } return b; };
   // Huber-TV の勾配（各チャネル独立、reg 内だけ）
   function tvGrad(x, delta, reg, out) {
     const { w, c, data } = x, { x0, y0, x1, y1 } = reg, bw = x1 - x0 + 1, bh = y1 - y0 + 1;
@@ -724,7 +749,7 @@
     }
     return out;
   }
-  E.RECON = { iters: 60, lambda: 1, huber: 4 };
+  E.RECON = { iters: 60, lambda: 1, huber: 4, jStart: 20, jEvery: 10 };
   E.reconstruct = function (y, p, opts = {}) {
     const { kernel = 'bilinear', iters = E.RECON.iters, lambda = E.RECON.lambda, huber = E.RECON.huber, jpeg, onProgress } = opts;
     const { w, h, c } = y, reg = E.reconRegion(p, w, h), { x0, y0, x1, y1 } = reg;
@@ -737,21 +762,17 @@
     if (holes) { const f = E.pushPullFill(x, wt); for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx; if (wt[i] < 1) for (let k = 0; k < c; k++) x.data[i * c + k] = f.data[i * c + k]; } }
     let covMax = 1; for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) covMax = Math.max(covMax, cov[yy * w + xx]);
     const tau = 1 / (covMax + 8 * lambda / huber);
-    let z = E.cloneImg(x), t = 1, prevRes = Infinity, yEff = y;
+    let z = E.cloneImg(x), yEff = y; const betas = E.fistaBetas(iters);
     const Az = E.newImg(w, h, c), r = E.newImg(w, h, c), g = E.newImg(w, h, c), tv = new Float32Array(w * h * c), xNew = E.cloneImg(x);
     for (let it = 0; it < iters; it++) {
       E.opA(z, p, kernel, reg, Az);
-      if (jpeg && it >= 20 && (it - 20) % 10 === 0 && E.jpegProject) yEff = E.jpegProject(Az, y, jpeg.info, jpeg.offset, reg);
-      let res = 0;
-      for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx, mm = m[i]; for (let k = 0; k < c; k++) { const d = mm * (Az.data[i * c + k] - yEff.data[i * c + k]); r.data[i * c + k] = d; res += d * d; } }
+      if (jpeg && it >= E.RECON.jStart && (it - E.RECON.jStart) % E.RECON.jEvery === 0 && E.jpegProject) yEff = E.jpegProject(Az, y, jpeg.info, jpeg.offset, reg);
+      for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx, mm = m[i]; for (let k = 0; k < c; k++) r.data[i * c + k] = mm * (Az.data[i * c + k] - yEff.data[i * c + k]); }
       E.opB(r, p, kernel, reg, g);
       tvGrad(z, huber, reg, tv);
       for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const o = (yy * w + xx) * c; for (let k = 0; k < c; k++) xNew.data[o + k] = Math.min(255, Math.max(0, z.data[o + k] - tau * (g.data[o + k] + lambda * tv[o + k]))); }
-      if (res > prevRes) t = 1; // 残差が増えたら加速をやめる
-      prevRes = res;
-      const tN = (1 + Math.sqrt(1 + 4 * t * t)) / 2, beta = (t - 1) / tN;
+      const beta = betas[it];
       for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const o = (yy * w + xx) * c; for (let k = 0; k < c; k++) { const v = xNew.data[o + k]; z.data[o + k] = v + beta * (v - x.data[o + k]); x.data[o + k] = v; } }
-      t = tN;
       if (onProgress) onProgress((it + 1) / iters);
     }
     return { x, coverage: cov, reg };
