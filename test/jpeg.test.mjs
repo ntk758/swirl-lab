@@ -85,3 +85,72 @@ test('adjoint table uses typed arrays only and matches opB', () => {
   const B = E.opB(r, p, 'bilinear', reg);
   for (let q = 0; q < w * h; q++) { let v = 0; for (let e = t.start[q]; e < t.start[q + 1]; e++) v += t.wt[e] * r.data[t.idx[e]]; const qx = q % w, qy = (q / w) | 0; if (qx >= reg.x0 && qx < reg.x1 && qy >= reg.y0 && qy < reg.y1) assert.ok(Math.abs(v - B.data[q]) < 1e-4, `q ${q}`); }
 });
+
+// ---- 入力の JPEG ノイズ除去（輝度の MAP 復号＋色を輝度で整える）----
+import sharp from '/opt/npm-tools/node_modules/sharp/dist/index.mjs';
+import { readFileSync } from 'node:fs';
+import { ladderRows, FIX } from '../bench/io.mjs';
+const lad = (stem, q, sampling = '4:2:0', extra = r => !r.orientation) => ladderRows().find(r => r.stem === stem && r.q === q && r.sampling === sampling && extra(r));
+// ブラウザと同じく EXIF の向きを当て、グレースケールも RGB にして読む
+async function loadDisplay(file) {
+  const { data, info } = await sharp(`${FIX}/${file}`).rotate().toColourspace('srgb').removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  return { w: info.width, h: info.height, c: 3, data: Float32Array.from(data) };
+}
+const lumaOf = img => { const Y = new Float32Array(img.w * img.h); for (let i = 0; i < Y.length; i++) Y[i] = 0.299 * img.data[i * 3] + 0.587 * img.data[i * 3 + 1] + 0.114 * img.data[i * 3 + 2]; return Y; };
+
+test('recovered luma coefficients match the file', async () => {
+  const gt = JSON.parse(readFileSync(`${FIX}/jq/luma_coefs.json`, 'utf8'));
+  for (const [f, g] of Object.entries(gt)) {
+    const y = await loadDisplay(`jq/${f}`), info = E.parseJpeg(fileBytes(`jq/${f}`)), r = E.lumaCoefsFromPixels(lumaOf(y), y.w, y.h, info.qLuma);
+    assert.equal(r.bx, g.bx); assert.equal(r.by, g.by);
+    let same = 0; for (let i = 0; i < g.data.length; i++) if (r.data[i] === g.data[i]) same++;
+    assert.ok(same / g.data.length >= 0.99, `${f}: ${(100 * same / g.data.length).toFixed(2)}%`);
+  }
+});
+
+test('denoise improves the pre-JPEG match', async () => {
+  for (const [stem, q, need] of [['astronaut_exp_10_p', 50, 0.3], ['coffee_quad_720_p', 50, 0.3], ['camera_exp_25_p', 50, 0.3], ['astronaut_exp_10_p', 95, -0.02]]) {
+    const row = lad(stem, q), y = await loadDisplay(row.file), pre = await loadImg(row.pre), d = E.jpegDenoise(y, E.parseJpeg(fileBytes(row.file)));
+    const gain = E.psnr(pre, d) - E.psnr(pre, y);
+    assert.ok(gain >= need, `${row.id}: ${gain.toFixed(3)} dB`);
+  }
+});
+
+test('luma stays inside the quantization cells', async () => {
+  const row = lad('coffee_lin_360_p', 40), y = await loadDisplay(row.file), info = E.parseJpeg(fileBytes(row.file)), d = E.jpegDenoise(y, info);
+  const n0 = E.lumaCoefsFromPixels(lumaOf(y), y.w, y.h, info.qLuma), Yd = lumaOf(d), b = new Float64Array(64), F = new Float64Array(64);
+  let ok = 0, tot = 0;
+  for (let by = 0; by < n0.by; by++) for (let bx = 0; bx < n0.bx; bx++) {
+    for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) b[j * 8 + i] = Yd[(by * 8 + j) * y.w + bx * 8 + i] - 128;
+    E.dct8x8(b, F);
+    for (let k = 0; k < 64; k++) { const q = info.qLuma[k], n = n0.data[(by * n0.bx + bx) * 64 + k]; tot++; if (F[k] >= (n - 0.5) * q - 1 && F[k] <= (n + 0.5) * q + 1) ok++; }
+  }
+  assert.ok(ok / tot >= 0.99, `${(100 * ok / tot).toFixed(2)}%`);
+});
+
+test('rotated jpeg denoise uses the stored grid', async () => {
+  const row = lad('coffee_quad_720_p', 50, '4:2:0', r => r.orientation === 6), y = await loadDisplay(row.file), pre = await loadImg(row.pre), info = E.parseJpeg(fileBytes(row.file));
+  assert.equal(info.orientation, 6); assert.equal(y.w, pre.w);
+  const d = E.jpegDenoise(y, info);
+  assert.ok(d, 'refused a rotated JPEG');
+  assert.ok(E.psnr(pre, d) - E.psnr(pre, y) >= 0.3, `gain ${(E.psnr(pre, d) - E.psnr(pre, y)).toFixed(3)}`);
+});
+
+test('denoise refuses scaled or mismatched size', async () => {
+  const row = lad('coffee_quad_720_p', 50), y = await loadDisplay(row.file), info = E.parseJpeg(fileBytes(row.file));
+  assert.equal(E.jpegDenoise(y, info, { scaled: true }), null);
+  assert.equal(E.jpegDenoise(E.resizeImg(y, 300), info), null);
+  assert.equal(E.jpegDenoise(y, null), null);
+});
+
+test('gray and odd sizes', async () => {
+  const g = lad('camera_exp_25_p', 50, 'gray'), yg = await loadDisplay(g.file), dg = E.jpegDenoise(yg, E.parseJpeg(fileBytes(g.file)));
+  assert.ok(dg && E.psnr(await loadImg(g.pre), dg) > E.psnr(await loadImg(g.pre), yg), 'gray did not improve');
+  // 8 の倍数でない大きさ（chelsea は 451×300）: 端の不完全なブロックの画素は入力のまま
+  const row = lad('chelsea_quad_720_n', 50), y = await loadDisplay(row.file), d = E.jpegDenoise(y, E.parseJpeg(fileBytes(row.file)));
+  assert.equal(y.w % 8 !== 0 || y.h % 8 !== 0, true);
+  const x0 = Math.floor(y.w / 8) * 8, y0 = Math.floor(y.h / 8) * 8;
+  let same = true;
+  for (let yy = 0; yy < y.h; yy++) for (let xx = 0; xx < y.w; xx++) if ((xx >= x0 || yy >= y0)) { const L = i => 0.299 * i[0] + 0.587 * i[1] + 0.114 * i[2], o = (yy * y.w + xx) * 3; if (Math.abs(L(d.data.subarray(o, o + 3)) - L(y.data.subarray(o, o + 3))) > 1e-3) same = false; }
+  assert.ok(same, 'edge pixels outside full blocks changed (luma)');
+});

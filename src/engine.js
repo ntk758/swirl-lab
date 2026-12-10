@@ -1172,6 +1172,100 @@
     return out;
   };
 
+  // ---- 入力の JPEG ノイズ除去（表示用）----
+  // 輝度: 量子化番号 n を復号済みの画素から読み直し（DCT して Q で割り丸める。jpeglib の正解と 99% 以上一致）、
+  //   min_Y  λ·HuberTV(Y) + Σ_k (6/Q_k²)(F_k(Y) − n_k Q_k)²  s.t.  F_k(Y) ∈ [(n_k−½)Q_k, (n_k+½)Q_k]
+  //   を FISTA で解く（データ項と区間制約は係数ごとの近接写像で正確に）。8×8 の完全なブロックだけを動かす。
+  // 色: 4:2:0 の色は 2×2 の中の配り方が決まらず、区間に合わせると悪化した（台帳）ので、復元した輝度を手がかりに
+  //   guided filter（局所的に 色 = a·輝度 + b）で整える。半径 1 より大きいと模様を壊した。
+  // 実測（試作）: 入力の領域で輝度 +0.2〜+0.85 dB、色 +0.17 dB。
+  E.JPEG_DN = { lam: 0.03, delta: 8, iters: 60, r: 1, eps: 25, maxPix: 4e6 };
+  // EXIF の向き o で、表示の画素 (x, y) が保存画像（幅 Ws・高さ Hs）のどの画素か
+  function storedIndex(o, x, y, Ws, Hs) {
+    switch (o) {
+      case 2: return y * Ws + (Ws - 1 - x);
+      case 3: return (Hs - 1 - y) * Ws + (Ws - 1 - x);
+      case 4: return (Hs - 1 - y) * Ws + x;
+      case 5: return x * Ws + y;
+      case 6: return (Hs - 1 - x) * Ws + y;
+      case 7: return (Hs - 1 - x) * Ws + (Ws - 1 - y);
+      case 8: return x * Ws + (Ws - 1 - y);
+      default: return y * Ws + x;
+    }
+  }
+  E.lumaCoefsFromPixels = function (Y, w, h, q) {
+    const bx = w >> 3, by = h >> 3, data = new Int32Array(bx * by * 64), b = new Float64Array(64), F = new Float64Array(64);
+    for (let j = 0; j < by; j++) for (let i = 0; i < bx; i++) {
+      for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) b[y * 8 + x] = Y[(j * 8 + y) * w + i * 8 + x] - 128;
+      E.dct8x8(b, F);
+      for (let k = 0; k < 64; k++) data[(j * bx + i) * 64 + k] = Math.round(F[k] / q[k]);
+    }
+    return { bx, by, data };
+  };
+  function boxMean(P, w, h, r) {
+    const I = new Float64Array((w + 1) * (h + 1)), o = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) { let s = 0; for (let x = 0; x < w; x++) { s += P[y * w + x]; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + s; } }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1), y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+      o[y * w + x] = (I[y1 * (w + 1) + x1] - I[y0 * (w + 1) + x1] - I[y1 * (w + 1) + x0] + I[y0 * (w + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+    }
+    return o;
+  }
+  // guided filter（He ら）: 手がかり I に対して、p を局所的に a·I + b で近似した結果
+  E.guidedFilter = function (I, p, w, h, r, eps) {
+    const n = w * h, Ip = new Float32Array(n), II = new Float32Array(n);
+    for (let i = 0; i < n; i++) { Ip[i] = I[i] * p[i]; II[i] = I[i] * I[i]; }
+    const mI = boxMean(I, w, h, r), mp = boxMean(p, w, h, r), mIp = boxMean(Ip, w, h, r), mII = boxMean(II, w, h, r), a = new Float32Array(n), b = new Float32Array(n);
+    for (let i = 0; i < n; i++) { a[i] = (mIp[i] - mI[i] * mp[i]) / (mII[i] - mI[i] * mI[i] + eps); b[i] = mp[i] - a[i] * mI[i]; }
+    const ma = boxMean(a, w, h, r), mb = boxMean(b, w, h, r), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) out[i] = ma[i] * I[i] + mb[i];
+    return out;
+  };
+  function restoreLuma(Y0, w, h, coefs, q, { lam, delta, iters }) {
+    const n = w * h, fx = coefs.bx * 8, fy = coefs.by * 8, tau = 1 / (lam * 8 / delta), betas = E.fistaBetas(iters);
+    let X = Float32Array.from(Y0); const Z = Float32Array.from(Y0), Xn = new Float32Array(n), px = new Float32Array(n), py = new Float32Array(n);
+    const b = new Float64Array(64), F = new Float64Array(64), wq = Float64Array.from(q, Q => 12 / (Q * Q));
+    for (let it = 0; it < iters; it++) {
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x, v = Z[i], gx = x + 1 < w ? Z[i + 1] - v : 0, gy = y + 1 < h ? Z[i + w] - v : 0, m = Math.max(delta, Math.hypot(gx, gy)); px[i] = gx / m; py[i] = gy / m; }
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = y * w + x; Xn[i] = y < fy && x < fx ? Z[i] + tau * lam * (px[i] - (x > 0 ? px[i - 1] : 0) + py[i] - (y > 0 ? py[i - w] : 0)) : Y0[i]; }
+      for (let j = 0; j < coefs.by; j++) for (let i = 0; i < coefs.bx; i++) {
+        for (let yy = 0; yy < 8; yy++) for (let xx = 0; xx < 8; xx++) b[yy * 8 + xx] = Xn[(j * 8 + yy) * w + i * 8 + xx] - 128;
+        E.dct8x8(b, F);
+        const base = (j * coefs.bx + i) * 64;
+        for (let k = 0; k < 64; k++) { const Q = q[k], nk = coefs.data[base + k], v0 = (F[k] / tau + wq[k] * nk * Q) / (1 / tau + wq[k]); F[k] = Math.min((nk + 0.5) * Q, Math.max((nk - 0.5) * Q, v0)); }
+        E.idct8x8(F, b);
+        for (let yy = 0; yy < 8; yy++) for (let xx = 0; xx < 8; xx++) Xn[(j * 8 + yy) * w + i * 8 + xx] = b[yy * 8 + xx] + 128;
+      }
+      const beta = betas[it];
+      for (let i = 0; i < n; i++) { const v = Xn[i]; Z[i] = v + beta * (v - X[i]); X[i] = v; }
+    }
+    return X;
+  }
+  // img: 表示の向きの画像（ブラウザが EXIF の向きを当てたもの）。使えない時（JPEG でない・アプリが縮小した・大きさが合わない・
+  // 大きすぎる）は null。
+  E.jpegDenoise = function (img, info, opts = {}) {
+    const P = { ...E.JPEG_DN, ...opts };
+    if (!img || !info || !info.qLuma || opts.scaled) return null;
+    const o = info.orientation >= 1 && info.orientation <= 8 ? info.orientation : 1, swap = o >= 5, Ws = info.width, Hs = info.height;
+    if ((swap ? Hs : Ws) !== img.w || (swap ? Ws : Hs) !== img.h || img.w * img.h > P.maxPix || Ws < 8 || Hs < 8) return null;
+    const n = Ws * Hs, c = img.c, d = img.data, idx = new Int32Array(n), Y = new Float32Array(n), Cb = new Float32Array(n), Cr = new Float32Array(n);
+    for (let y = 0; y < img.h; y++) for (let x = 0; x < img.w; x++) idx[y * img.w + x] = storedIndex(o, x, y, Ws, Hs);
+    for (let i = 0; i < n; i++) {
+      const s = idx[i], r = d[i * c], g = c === 1 ? r : d[i * c + 1], bl = c === 1 ? r : d[i * c + 2];
+      Y[s] = 0.299 * r + 0.587 * g + 0.114 * bl; Cb[s] = -0.168736 * r - 0.331264 * g + 0.5 * bl + 128; Cr[s] = 0.5 * r - 0.418688 * g - 0.081312 * bl + 128;
+    }
+    const Yr = restoreLuma(Y, Ws, Hs, E.lumaCoefsFromPixels(Y, Ws, Hs, info.qLuma), info.qLuma, P);
+    const gray = c === 1 || info.sampling === 'gray', Cb2 = gray ? Cb : E.guidedFilter(Yr, Cb, Ws, Hs, P.r, P.eps), Cr2 = gray ? Cr : E.guidedFilter(Yr, Cr, Ws, Hs, P.r, P.eps);
+    const out = E.newImg(img.w, img.h, c), cl = v => v < 0 ? 0 : v > 255 ? 255 : v;
+    for (let i = 0; i < n; i++) {
+      const s = idx[i], yv = Yr[s], cb = Cb2[s] - 128, cr = Cr2[s] - 128;
+      if (c === 1) { out.data[i] = cl(yv); continue; }
+      out.data[i * c] = cl(yv + 1.402 * cr); out.data[i * c + 1] = cl(yv - 0.344136 * cb - 0.714136 * cr); out.data[i * c + 2] = cl(yv + 1.772 * cb);
+      for (let k = 3; k < c; k++) out.data[i * c + k] = d[i * c + k];
+    }
+    return out;
+  };
+
   // ===================== metrics =====================
   E.psnr = function (a, b, mask) {
     const c = a.c, n = a.w * a.h;
