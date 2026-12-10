@@ -1,0 +1,13 @@
+s_astronaut_exp_10_p_q50       y: c 1.09 curve 0.290 simple 16.46 | dn: c 1.41 curve 0.340 simple 16.40
+s_astronaut_exp_10_p_q30       y: c 2.48 curve 0.341 simple 16.24 | dn: c 2.48 curve 0.341 simple 16.24
+s_astronaut_quad_360_p_q50     y: c 3.04 curve 0.068 simple 14.27 | dn: c 3.58 curve 0.046 simple 14.32
+s_astronaut_quad_360_p_q30     y: c 1.28 curve 0.054 simple 13.88 | dn: c 1.38 curve 0.054 simple 14.46
+s_astronaut_lin_360_n_q50      y: c 0.38 curve 0.013 simple 18.21 | dn: c 0.38 curve 0.013 simple 18.21
+s_astronaut_lin_360_n_q30      y: c 0.57 curve 0.011 simple 18.76 | dn: c 0.57 curve 0.054 simple 12.98
+s_coffee_exp_25_n_q50          y: c 2.46 curve 0.379 simple 17.02 | dn: c 1.95 curve 0.378 simple 16.94
+s_coffee_exp_25_n_q30          y: c 1.50 curve 0.330 simple 17.03 | dn: c 1.67 curve 0.360 simple 16.99
+s_coffee_quad_720_p_q50        y: c 0.50 curve 0.085 simple 19.92 | dn: c 0.50 curve 0.123 simple 18.15
+s_coffee_quad_720_p_q30        y: c 0.50 curve 0.057 simple 19.50 | dn: c 0.54 curve 0.131 simple 17.45
+s_coffee_lin_360_p_q50         y: c 1.97 curve 0.156 simple 15.66 | dn: c 2.16 curve 0.137 simple 15.71
+s_coffee_lin_360_p_q30         y: c 1.97 curve 0.150 simple 15.74 | dn: c 1.00 curve 0.123 simple 15.94
+median simple PSNR at the estimate: y 16.74 dn 16.32; Δ median -0.02; curve err median y 0.117 dn 0.127
