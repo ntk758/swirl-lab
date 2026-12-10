@@ -60,3 +60,18 @@ test('ladder fixtures are JPEGs of the pre-JPEG swirl', async () => {
     assert.ok(ps[0] > ps[1] && ps[1] > ps[2], `${stem} ${ps.map(v => v.toFixed(2))}`);
   }
 });
+
+// ---- 最終レビュー: ベンチが今の版を測っているか ----
+test('npm bench applies the JPEG table to JPEG rows', async () => {
+  const { hqOptsFor } = await import('../bench/run.mjs');
+  const q50 = situationRows().find(r => r.situation === 'q50'), png = situationRows().find(r => r.situation === 'png');
+  const y = await loadImg(q50.file);
+  assert.equal(hqOptsFor(q50, y, 'notrace').lambda, 3);
+  assert.equal(hqOptsFor(png, await loadImg(png.file), 'notrace').lambda, undefined);
+});
+test('ladder bench loads EXIF-rotated rows in display orientation', async () => {
+  const { loadLadderInput } = await import('../bench/jpeg_ladder.mjs');
+  const row = ladderRows().find(r => r.orientation === 6), y = await loadLadderInput(row), pre = await loadImg(row.pre);
+  assert.equal(y.w, pre.w); assert.equal(y.h, pre.h);
+  assert.ok(E.psnr(pre, y) > 25, `psnr ${E.psnr(pre, y).toFixed(2)}`);
+});

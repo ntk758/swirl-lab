@@ -5,7 +5,8 @@ import sharp from '/opt/npm-tools/node_modules/sharp/dist/index.mjs';
 import { launch, distUrl } from './browser.mjs';
 const browser = await launch();
 const results = [];
-const t = async (name, fn) => { const t0 = Date.now(); try { await fn(); results.push('ok'); console.log(`ok - ${name} (${((Date.now() - t0) / 1000).toFixed(1)}s)`); } catch (e) { results.push('fail'); console.log(`not ok - ${name}\n    ${e.message.split('\n')[0]}`); } };
+const ONLY = process.env.ONLY ? new RegExp(process.env.ONLY) : null; // ONLY='正規表現' で一部だけ走らせる
+const t = async (name, fn) => { if (ONLY && !ONLY.test(name)) return; const t0 = Date.now(); try { await fn(); results.push('ok'); console.log(`ok - ${name} (${((Date.now() - t0) / 1000).toFixed(1)}s)`); } catch (e) { results.push('fail'); console.log(`not ok - ${name}\n    ${e.message.split('\n')[0]}`); } };
 async function open(width = 1100) {
   const page = await browser.newPage({ viewport: { width, height: 900 } });
   page.on('pageerror', e => console.log('[pageerror]', e.message));
@@ -193,6 +194,36 @@ await t('denoise result is not reused across images', async () => {
   await page.waitForTimeout(1500);
   assert.equal(await page.evaluate(() => globalThis.__lab.dnActive), false);
   assert.equal((await page.textContent('#jpegInfo')).trim(), '');
+  await page.close();
+});
+// ---- 最終レビューの指摘への修正 ----
+await t('self mode denoise is dropped when the swirl changes', async () => {
+  const page = await open();
+  await setVal(page, 'applyJpeg', 50, 'change');
+  await page.waitForFunction(() => globalThis.__lab.dnActive === true, null, { timeout: 60000 });
+  await setVal(page, 'posX', 30);
+  const after = await page.evaluate(() => new Promise(r => requestAnimationFrame(() => r(globalThis.__lab.dnActive))));
+  assert.equal(after, false, 'stale denoised input still active after the swirl changed');
+  await page.close();
+});
+await t('auto restore does not cancel the denoise', async () => {
+  const page = await open();
+  await page.click('#modeGiven');
+  await page.setInputFiles('#file', ladderFile('s_coffee_lin_360_p_q40.jpg'));
+  await page.click('#autoBtn');
+  await page.waitForFunction(() => globalThis.__lab.dnActive === true, null, { timeout: 120000 });
+  await page.close();
+});
+await t('denoise that cannot run does not leave a stuck message', async () => {
+  const page = await open();
+  await page.click('#modeGiven');
+  const buffer = await sharp({ create: { width: 6, height: 6, channels: 3, background: { r: 120, g: 80, b: 40 } } }).jpeg({ quality: 40 }).toBuffer();
+  await page.setInputFiles('#file', { name: 'tiny.jpg', mimeType: 'image/jpeg', buffer });
+  await page.waitForFunction(() => /品質/.test(document.getElementById('jpegInfo').textContent), null, { timeout: 30000 });
+  await page.waitForTimeout(4000);
+  const text = (await page.textContent('#jpegInfo')).trim();
+  console.log('    jpegInfo:', text.slice(-60));
+  assert.ok(!/除いています/.test(text), 'stuck: ' + text);
   await page.close();
 });
 await browser.close();

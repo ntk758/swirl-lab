@@ -26,6 +26,12 @@ export function paramErrors(p, t) {
   for (let i = 0; i < n; i++) { const r = (i + 0.5) / n * ext, a = E.angleAt(t, r), b = E.angleAt(p, r); num += Math.abs(a - b) * r; den += Math.abs(a) * r; }
   return { centerErr: Math.hypot(p.cx - t.cx, p.cy - t.cy), curveErr: den > 0 ? num / den : 0 };
 }
+// 高精度復元の設定（アプリと同じ）: 推定の状況と、JPEG ならその品質の表（E.reconOpts）。PNG なら状況だけ。
+export function hqOptsFor(row, y, situation, { jpegBytes = true } = {}) {
+  const info = jpegBytes && E.parseJpeg ? E.parseJpeg(fileBytes(row.file)) : null;
+  const prof = info && E.jpegProfile ? E.jpegProfile(info, { scaled: false, w: y.w, h: y.h }) : null;
+  return E.reconOpts ? E.reconOpts(situation, prof) : {};
+}
 export async function evalRow(row, engine, { hq = false, jpegBytes = true } = {}) {
   const y = await loadImg(row.file), o = await loadImg(row.orig), t = truthParams(row, y.w, y.h), m = disk(y.w, y.h, t);
   const out = { id: row.id, base: row.base, model: row.model, jpeg: row.jpeg, situation: row.situation, traceExpected: row.traceExpected, n: row.n };
@@ -36,11 +42,13 @@ export async function evalRow(row, engine, { hq = false, jpegBytes = true } = {}
   if (p) Object.assign(out, paramErrors(p, t));
   if (engine !== 'legacy' && estimateWith.last) { const L = estimateWith.last; out.noSwirl = L.noSwirl; out.estSituation = L.situation; out.trace = L.trace ? { z: L.trace.z, kernel: L.trace.kernel, n: L.trace.n } : null; out.cues = L.cands[0]?.cues; out.cands = L.cands.map(c => ({ np: { ...c.np, knots: c.np.knots ? Array.from(c.np.knots) : undefined }, cues: c.cues, score: c.score, psnr: E.psnr(o, E.warp(y, c.p, -1, 'bilinear').img, m) })); }
   if (hq && E.reconstruct) {
-    const jp = row.jpeg && jpegBytes && E.parseJpeg ? E.parseJpeg(fileBytes(row.file)) : null;
-    const jopt = jp ? { info: jp, offset: { ox: 0, oy: 0 } } : undefined;
-    out.truthHQ = E.psnr(o, E.reconstruct(y, t, { jpeg: jopt }).x, m);
-    if (row.jpeg && jopt) out.truthHQnoJ = E.psnr(o, E.reconstruct(y, t, {}).x, m);
-    if (p) out.estHQ = E.psnr(o, E.reconstruct(y, p, { jpeg: jopt, ...(E.reconOpts && engine !== 'legacy' && estimateWith.last ? E.reconOpts(estimateWith.last.situation) : {}) }).x, m);
+    // 正解パラメータでも推定パラメータでも、アプリと同じ設定（推定の状況＋JPEG の品質の表）で戻す。
+    // truthHQnoJ: JPEG の表を使わない設定（状況だけ）で戻した時。表の効き目を見るため、設定が違う時だけ。
+    const sit = engine !== 'legacy' && estimateWith.last ? estimateWith.last.situation : undefined;
+    const ho = hqOptsFor(row, y, sit, { jpegBytes }), plain = E.reconOpts ? E.reconOpts(sit, null) : {};
+    out.truthHQ = E.psnr(o, E.reconstruct(y, t, ho).x, m);
+    if (JSON.stringify(plain) !== JSON.stringify(ho)) out.truthHQnoJ = E.psnr(o, E.reconstruct(y, t, plain).x, m);
+    if (p) out.estHQ = E.psnr(o, E.reconstruct(y, p, ho).x, m);
   }
   return out;
 }

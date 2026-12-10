@@ -182,3 +182,61 @@ test('jpeg settings beat defaults at truth on low quality', async () => {
     assert.ok(gain >= 0.2, `${row.id}: ${gain.toFixed(3)} dB`);
   }
 });
+
+// ---- 最終レビューの指摘への修正 ----
+test('traced jpeg below quality 90 does not get the trace λ0.5', async () => {
+  const { prof } = await profOf(lad('coffee_lin_360_p', 85));
+  assert.ok(prof.usable && prof.quality >= 80 && prof.quality < 90, JSON.stringify(prof));
+  assert.deepEqual(E.reconOpts('trace', prof), {});
+});
+test('denoise refuses images above 2 megapixels', async () => {
+  const row = lad('coffee_lin_360_p', 50), base = E.parseJpeg(fileBytes(row.file)), W = 1500, H = 1400;
+  const img = E.newImg(W, H, 3); for (let i = 0; i < img.data.length; i++) img.data[i] = (i * 37) % 251;
+  assert.equal(E.JPEG_DN.maxPix <= 2e6, true);
+  // assert.equal(大きな画像, null) は失敗した時に配列全体を文字列にしてメモリを食いつぶすので使わない
+  assert.ok(E.jpegDenoise(img, { ...base, width: W, height: H, orientation: 1 }) === null, 'not refused');
+});
+test('denoise still improves colour-managed decodes', async () => {
+  // 台帳の実測: γ0.9/1.1・P3→sRGB・Adobe RGB→sRGB の色変換をした復号でも +0.25〜+0.84 dB（そのままの復号は +0.41〜+0.89）。
+  // 画素が量子化の格子からずれていても悪化しなかったので、画素では拒まない（拒むのは成分 1 が輝度でない JPEG だけ）。
+  const row = lad('astronaut_exp_10_p', 50), y = await loadDisplay(row.file), pre = await loadImg(row.pre), info = E.parseJpeg(fileBytes(row.file));
+  const g = img => { const o = E.cloneImg(img); for (let i = 0; i < o.data.length; i++) o.data[i] = Math.round(255 * Math.pow(o.data[i] / 255, 0.9)); return o; };
+  const cy = g(y), cp = g(pre), d = E.jpegDenoise(cy, info);
+  assert.ok(d !== null, 'refused');
+  const gain = E.psnr(cp, d) - E.psnr(cp, cy);
+  assert.ok(gain >= 0.3, 'gain ' + gain.toFixed(2));
+});
+// libjpeg-turbo（src/jdapimin.c の default_decompress_parms）と同じ判定: JFIF があれば YCbCr、なければ Adobe の transform、
+// それもなければ成分 ID（1,2,3 → YCbCr、'R','G','B' → RGB）。4 成分は Adobe transform 2 なら YCCK、それ以外は CMYK。
+const insertAfterSoi = (b, seg) => Uint8Array.from([0xff, 0xd8, ...seg, ...b.slice(2)]);
+const adobe = t => [0xff, 0xee, 0, 14, 0x41, 0x64, 0x6f, 0x62, 0x65, 0, 100, 0, 0, 0, 0, t];
+function segments(b) { const out = []; for (let i = 2; i + 4 <= b.length;) { if (b[i] !== 0xff) { i++; continue; } const mk = b[i + 1]; if (mk === 0xda) break; const len = (b[i + 2] << 8) | b[i + 3]; out.push({ mk, at: i, end: i + 2 + len }); i += 2 + len; } return out; }
+function dropApp0(b) { const a = segments(b).find(g => g.mk === 0xe0); return Uint8Array.from([...b.slice(0, a.at), ...b.slice(a.end)]); }
+function setCompIds(b, ids) { const o = Uint8Array.from(b), f = segments(o).find(g => g.mk >= 0xc0 && g.mk <= 0xc2); ids.forEach((id, k) => { o[f.at + 4 + 6 + 3 * k] = id; }); return o; }
+const cmykOf = async row => new Uint8Array(await sharp(`${FIX}/${row.pre}`).toColourspace('cmyk').jpeg({ quality: 50 }).toBuffer());
+test('JPEG colour space follows libjpeg-turbo', async () => {
+  const jf = fileBytes(lad('coffee_lin_360_p', 50).file), bare = dropApp0(jf);
+  assert.equal(E.parseJpeg(jf).color, 'ycc');
+  assert.equal(E.parseJpeg(fileBytes(lad('camera_exp_25_p', 50, 'gray').file)).color, 'gray');
+  assert.equal(E.parseJpeg(bare).color, 'ycc');
+  assert.equal(E.parseJpeg(insertAfterSoi(bare, adobe(0))).color, 'rgb');
+  assert.equal(E.parseJpeg(insertAfterSoi(bare, adobe(1))).color, 'ycc');
+  assert.equal(E.parseJpeg(insertAfterSoi(jf, adobe(0))).color, 'ycc');
+  assert.equal(E.parseJpeg(setCompIds(bare, [82, 71, 66])).color, 'rgb');
+  const cm = await cmykOf(lad('coffee_lin_360_p', 50));
+  assert.equal(E.parseJpeg(cm).color, 'cmyk');
+  assert.equal(E.parseJpeg(insertAfterSoi(dropAdobe(cm), adobe(2))).color, 'ycck');
+});
+function dropAdobe(b) { const a = segments(b).find(g => g.mk === 0xee); return Uint8Array.from([...b.slice(0, a.at), ...b.slice(a.end)]); }
+test('CMYK and RGB-stored JPEGs get no denoise and no JPEG table', async () => {
+  const row = lad('coffee_lin_360_p', 50), cm = await cmykOf(row), info = E.parseJpeg(cm);
+  const { data, info: si } = await sharp(Buffer.from(cm)).toColourspace('srgb').removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  const y = { w: si.width, h: si.height, c: 3, data: Float32Array.from(data) };
+  assert.ok(E.jpegDenoise(y, info) === null, 'denoised a CMYK JPEG');
+  const prof = E.jpegProfile(info, { scaled: false, w: y.w, h: y.h });
+  assert.equal(prof.usable, false); assert.match(prof.reason, /CMYK/);
+  assert.deepEqual(E.reconOpts('notrace', prof), {});
+  const rgb = E.parseJpeg(insertAfterSoi(dropApp0(fileBytes(row.file)), adobe(0))), y2 = await loadDisplay(row.file);
+  assert.ok(E.jpegDenoise(y2, rgb) === null, 'denoised an RGB-stored JPEG');
+  assert.equal(E.jpegProfile(rgb, { scaled: false, w: y2.w, h: y2.h }).usable, false);
+});

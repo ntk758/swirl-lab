@@ -3,6 +3,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { loadImg, fixture, truthParams, fileBytes, FIX } from './io.mjs';
+import { hqOptsFor } from './run.mjs';
 const E = globalThis.SwirlEngine;
 const dir = path.dirname(FIX), rd = f => JSON.parse(readFileSync(path.join(dir, f), 'utf8'));
 const res = rd('out-final.json'), leg = Object.fromEntries(rd('out-legacy96.json').map(r => [r.id, r]));
@@ -33,8 +34,7 @@ for (const [i, r] of res.entries()) {
   const ranked = E.rank(items(r), W), top = ranked[0];
   const prep = E.prepare(E.grayPyramid(y, [E.ESTIMATE_LEVELS.hi])[0], { blur: E.HI_BLUR });
   const fin = E.refineParams(prep, top.p, { wide: true }), p = E.toPixel(fin, y.w, y.h); if (fin.knots) p.knots = fin.knots;
-  const jp = row.jpeg ? E.parseJpeg(fileBytes(row.file)) : null, jopt = jp ? { info: jp, offset: { ox: 0, oy: 0 } } : undefined;
-  const estSimple = E.psnr(o, E.warp(y, p, -1).img, m), estHQ = E.psnr(o, E.reconstruct(y, p, { jpeg: jopt }).x, m);
+  const estSimple = E.psnr(o, E.warp(y, p, -1).img, m), estHQ = E.psnr(o, E.reconstruct(y, p, hqOptsFor(row, y, r.estSituation)).x, m);
   const noSwirl = top.cues.c1local > W.noSwirl || top.cues.c3 > W.c3veto;
   const L = leg[r.id];
   const rowOut = { id: r.id, base: r.base, model: r.model, jpeg: r.jpeg, truthSimple: r.truthSimple, truthHQ: r.truthHQ, truthHQnoJ: r.truthHQnoJ, input: E.psnr(o, y, m), estSimple, estHQ, noSwirl, estModel: fin.model, legacy: L ? L.estSimple : null };

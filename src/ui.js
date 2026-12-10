@@ -80,32 +80,40 @@
   }
   async function getSwFull() { if (mode === 'given') return swFull; if (!swFull) { clearTimeout(fullTimer); swBusy = buildFullSwirl(); } return swFull || await swBusy || swFull; }
 
-  // ---- JPEG: 品質の表示と、入力のノイズ除去（表示用。画像ごとに 1 回、専用の Worker で）----
-  let dn = null, dnWorker = null, dnKey = '';
-  const curKey = () => swKey + '|' + gen;
+  // ---- JPEG: 品質の表示と、入力のノイズ除去（表示用。入力の画像ごとに 1 回、専用の Worker で）----
+  // dn（結果）と dnJob（実行中・失敗）は、どの入力の画像（swFull のオブジェクト）から作ったかを持つ。自分でかけるモードで
+  // 渦を変えると swFull はすぐ null になり、作り直すと別のオブジェクトになるので、古い結果が新しい渦に使われることはない。
+  let dn = null, dnJob = null;
   function jpegProf() { return swJpeg && swFull ? E.jpegProfile(swJpeg.info, { scaled: mode === 'given' && scaled, w: swFull.w, h: swFull.h }) : null; }
   const dnAllowed = pf => !!(pf && pf.usable && pf.quality <= E.JPEG_DN.maxQuality && swFull.w * swFull.h <= E.JPEG_DN.maxPix);
-  const dnActive = () => !!(dn && dn.key === curKey() && $('jpegDn').checked);
+  const dnActive = () => !!(dn && swFull && dn.src === swFull && $('jpegDn').checked);
   function refreshJpeg() {
-    if (dn && dn.key !== curKey()) dn = null;
+    if (dn && dn.src !== swFull) dn = null;
+    if (dnJob && dnJob.src !== swFull) { if (dnJob.state === 'running') { dnJob.worker.terminate(); failWaiters(dnJob.worker, cancelledError()); } dnJob = null; }
     const pf = jpegProf(), info = $('jpegInfo');
     if (!pf) { info.textContent = ''; $('jpegDnLabel').hidden = true; return; }
     if (!pf.usable) { info.textContent = `JPEG（品質≈${pf.quality}）ですが、${pf.reason}、JPEG 向けの処理は使っていません。`; $('jpegDnLabel').hidden = true; return; }
-    const ro = E.reconOpts(imgSituation, pf), allowed = dnAllowed(pf);
+    const ro = E.reconOpts(imgSituation, pf), allowed = dnAllowed(pf), failed = !!(dnJob && dnJob.state === 'failed');
     let t = `JPEG（品質≈${pf.quality}・色の間引き ${pf.sampling}）を検出しました。高精度復元は、` + (ro.lambda && pf.quality < 90 ? `JPEG のノイズを持ち上げにくい設定（正則化 ${ro.lambda}）で行います。` : '品質が高いので既定の設定で行います。');
-    if (allowed && $('jpegDn').checked) {
+    if (allowed && failed) t += 'ブロックノイズの除去は、この画像ではできませんでした。';
+    else if (allowed && $('jpegDn').checked) {
       if (dnActive()) t += '表示は、ブロックノイズと色にじみを除いた入力から戻しています。';
-      else { t += '入力のブロックノイズを除いています…'; if (dnKey !== curKey()) startDn(); }
+      else { t += '入力のブロックノイズを除いています…'; if (!dnJob) startDn(); }
     }
-    info.textContent = t; $('jpegDnLabel').hidden = !allowed;
+    info.textContent = t; $('jpegDnLabel').hidden = !allowed || failed;
   }
   function startDn() {
-    const key = dnKey = curKey(), img = { ...swFull, data: Float32Array.from(swFull.data) };
-    if (dnWorker) dnWorker.terminate();
-    dnWorker = makeWorker();
-    call(dnWorker, { op: 'jpegDenoise', img, info: swJpeg.info, opts: { scaled: mode === 'given' && scaled } }, null, [img.data.buffer])
-      .then(r => { if (key !== curKey()) return; if (!r) { dnKey = ''; return; } dn = { key, full: r, prev: resizeImg(r, swPrev.w, swPrev.h) }; refreshJpeg(); schedule(); })
-      .catch(e => { if (!e.cancelled) console.warn(e); if (key === dnKey) dnKey = ''; });
+    const src = swFull, img = { ...src, data: Float32Array.from(src.data) }, job = dnJob = { src, worker: makeWorker(), state: 'running' };
+    const finish = (state, r) => {
+      job.worker.terminate();
+      if (dnJob !== job) return;               // 別の画像に移った（その時に止めてある）
+      if (src !== swFull) { dnJob = null; return; } // 渦を作り直している最中。できあがった時の refreshJpeg に任せる
+      job.state = state; if (r) dn = { src, full: r, prev: resizeImg(r, swPrev.w, swPrev.h) };
+      refreshJpeg(); schedule();
+    };
+    call(job.worker, { op: 'jpegDenoise', img, info: swJpeg.info, opts: { scaled: mode === 'given' && scaled } }, null, [img.data.buffer])
+      .then(r => finish(r ? 'done' : 'failed', r))
+      .catch(e => { if (e.cancelled) return; console.warn(e); finish('failed', null); });
   }
   $('jpegDn').addEventListener('change', () => { refreshJpeg(); schedule(); });
 
@@ -249,10 +257,15 @@
     url = url || workerUrl || (workerUrl = URL.createObjectURL(new Blob([$('engine-src').textContent + '\n' + $('worker-src').textContent], { type: 'text/javascript' })));
     const w = new Worker(url);
     w.onmessage = e => { const h = waiters.get(e.data.id); if (!h) return; if (e.data.progress != null) { h.progress && h.progress(e.data.progress); return; } waiters.delete(e.data.id); e.data.error ? h.reject(new Error(e.data.error)) : h.resolve(e.data.result); };
+    // Worker そのものが落ちた（メモリ不足など）時も、待っている呼び出しを終わらせる
+    w.onerror = e => { e.preventDefault(); failWaiters(w, new Error(e.message || 'Worker error')); };
     return w;
   }
-  function resetPool() { if (pool) pool.forEach(w => w.terminate()); pool = null; for (const h of waiters.values()) h.reject(Object.assign(new Error('cancelled'), { cancelled: true })); waiters.clear(); }
-  const call = (w, msg, progress, transfer) => new Promise((resolve, reject) => { const id = ++msgId; waiters.set(id, { resolve, reject, progress }); w.postMessage({ ...msg, id }, transfer || []); });
+  const cancelledError = () => Object.assign(new Error('cancelled'), { cancelled: true });
+  function failWaiters(w, err) { for (const [id, h] of waiters) if (h.w === w) { waiters.delete(id); h.reject(err); } }
+  // プールだけを止める（入力のノイズ除去の Worker は別に持っていて、ここでは止めない）
+  function resetPool() { const old = pool || []; pool = null; for (const w of old) { w.terminate(); failWaiters(w, cancelledError()); } }
+  const call = (w, msg, progress, transfer) => new Promise((resolve, reject) => { const id = ++msgId; waiters.set(id, { resolve, reject, progress, w }); w.postMessage({ ...msg, id }, transfer || []); });
   async function poolRunner(grays) {
     const P = getPool(); await Promise.all(P.map(w => call(w, { op: 'setup', grays })));
     return tasks => Promise.all(tasks.map((t, i) => call(P[i % P.length], { op: 'task', task: t })));

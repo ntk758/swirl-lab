@@ -837,9 +837,12 @@
   // 実測（既定 λ1 比）: q75 λ2 +0.12〜+0.23、q50 λ3 +0.25〜+0.50、q20 λ4 +0.43〜+0.74 dB。q≤85 で λ0.5 は −0.26〜−0.72。
   // 品質の階段の全 84 行（台帳 Task 2）: q80〜89 の λ2 は確認用で −0.08（最小 −0.40）だったので既定のままにした。
   E.RECON_BY_JPEG = [{ maxQ: 34, lambda: 4 }, { maxQ: 69, lambda: 3 }, { maxQ: 79, lambda: 2 }];
+  // 品質 90 未満の JPEG では、痕跡ありの λ0.5（PNG で決めた値）も使わない（q85 で −0.26〜−0.49 dB、最終レビュー I1）。
   E.reconOpts = (situation, jpegProfile) => {
-    const j = jpegProfile && jpegProfile.usable ? E.RECON_BY_JPEG.find(t => jpegProfile.quality <= t.maxQ) : null;
-    if (j) return { lambda: j.lambda, huber: 8, iters: 120 };
+    if (jpegProfile && jpegProfile.usable && jpegProfile.quality < 90) {
+      const j = E.RECON_BY_JPEG.find(t => jpegProfile.quality <= t.maxQ);
+      return j ? { lambda: j.lambda, huber: 8, iters: 120 } : {};
+    }
     return { ...(E.RECON_BY_SITUATION[situation] || {}) };
   };
   // 反復の準備（CPU/GPU 共通）: データとして使える画素 m、被覆率 cov、初期値 x（単純な逆変換＋穴埋め）、刻み tau
@@ -1087,7 +1090,7 @@
   E.parseJpeg = function (b) {
     if (!b || b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
     const tables = {}, info = { orientation: 1 };
-    let i = 2, comps = null;
+    let i = 2, comps = null, jfif = false, adobe = -1;
     const u16 = j => (b[j] << 8) | b[j + 1];
     while (i + 4 <= b.length) {
       if (b[i] !== 0xff) { i++; continue; }
@@ -1108,6 +1111,10 @@
         info.height = u16(s + 1); info.width = u16(s + 3);
         const n = b[s + 5]; comps = [];
         for (let k = 0; k < n; k++) { const o = s + 6 + 3 * k; comps.push({ id: b[o], H: b[o + 1] >> 4, V: b[o + 1] & 15, tq: b[o + 2] }); }
+      } else if (mk === 0xe0 && len - 2 >= 14 && b[s] === 0x4a && b[s + 1] === 0x46 && b[s + 2] === 0x49 && b[s + 3] === 0x46 && b[s + 4] === 0) {
+        jfif = true;
+      } else if (mk === 0xee && len - 2 >= 12 && b[s] === 0x41 && b[s + 1] === 0x64 && b[s + 2] === 0x6f && b[s + 3] === 0x62 && b[s + 4] === 0x65) {
+        adobe = b[s + 11];
       } else if (mk === 0xe1 && b[s] === 0x45 && b[s + 1] === 0x78 && b[s + 2] === 0x69 && b[s + 3] === 0x66) {
         const t = s + 6, le = b[t] === 0x49;
         const r16 = j => le ? b[j] | (b[j + 1] << 8) : u16(j), r32 = j => le ? (b[j] | (b[j + 1] << 8) | (b[j + 2] << 16)) + b[j + 3] * 16777216 : b[j] * 16777216 + ((b[j + 1] << 16) | (b[j + 2] << 8) | b[j + 3]);
@@ -1119,6 +1126,12 @@
     if (!comps || !tables[comps[0].tq]) return null;
     info.qLuma = tables[comps[0].tq];
     info.qChroma = comps[1] && tables[comps[1].tq] ? tables[comps[1].tq] : null;
+    // 色の記録方式: libjpeg-turbo（src/jdapimin.c の default_decompress_parms）と同じ判定。'ycc' と 'gray' 以外では
+    // 成分 1 が輝度ではない（CMYK・YCCK・RGB のまま記録）
+    const id = comps.map(c => c.id);
+    info.color = comps.length === 1 ? 'gray'
+      : comps.length === 3 ? (jfif ? 'ycc' : adobe >= 0 ? (adobe === 0 ? 'rgb' : 'ycc') : id[0] === 82 && id[1] === 71 && id[2] === 66 ? 'rgb' : 'ycc')
+      : comps.length === 4 ? (adobe >= 1 ? 'ycck' : 'cmyk') : 'unknown';
     if (comps.length === 1) info.sampling = 'gray';
     else { const y = comps[0], c = comps[1]; info.sampling = y.H === c.H && y.V === c.V ? '4:4:4' : y.H === 2 * c.H && y.V === 2 * c.V ? '4:2:0' : y.H === 2 * c.H && y.V === c.V ? '4:2:2' : 'other'; }
     const S = Array.from(info.qLuma, (q, k) => q * 100 / STD_LUMA[k]).sort((a, b) => a - b)[32];
@@ -1166,8 +1179,10 @@
   E.jpegProfile = function (info, { scaled = false, w, h } = {}) {
     if (!info || !info.qLuma) return null;
     const o = info.orientation >= 5 && info.orientation <= 8, W = o ? info.height : info.width, H = o ? info.width : info.height;
-    const usable = !scaled && (w == null || (W === w && H === h));
-    return { usable, reason: scaled ? '大きな画像を縮小して処理しているため' : usable ? '' : '画像の大きさがJPEGの記録と一致しないため', quality: info.quality, sampling: info.sampling, orientation: info.orientation || 1 };
+    const plain = !info.color || info.color === 'ycc' || info.color === 'gray';
+    const usable = plain && !scaled && (w == null || (W === w && H === h));
+    const reason = !plain ? '色の記録方式（CMYK・RGB など）が通常の JPEG と違うため' : scaled ? '大きな画像を縮小して処理しているため' : usable ? '' : '画像の大きさがJPEGの記録と一致しないため';
+    return { usable, reason, quality: info.quality, sampling: info.sampling, orientation: info.orientation || 1 };
   };
   // ---- 入力の JPEG ノイズ除去（表示用）----
   // 輝度: 量子化番号 n を復号済みの画素から読み直し（DCT して Q で割り丸める。jpeglib の正解と 99% 以上一致）、
@@ -1178,7 +1193,8 @@
   // 実測（試作）: 入力の領域で輝度 +0.2〜+0.85 dB、色 +0.17 dB。
   // maxQuality: 品質の階段（台帳 Task 3 のゲート）で、渦を戻した後の単純逆変換の差は品質 95〜20 で中央値 −0.01〜+0.08 dB
   // （入力の領域では +0.16〜+0.72 dB）。目に見えるブロックが出る品質 80 以下だけで使う。高精度復元の入力に使うのは −0.0〜−0.12 dB で不採用。
-  E.JPEG_DN = { lam: 0.03, delta: 8, iters: 60, r: 1, eps: 25, maxPix: 4e6, maxQuality: 80 };
+  // maxPix: 1 画素あたり約 100 バイトの作業領域が要る（4M 画素で約 400MB、最終レビュー）ので 2M 画素まで。
+  E.JPEG_DN = { lam: 0.03, delta: 8, iters: 60, r: 1, eps: 25, maxPix: 2e6, maxQuality: 80 };
   // EXIF の向き o で、表示の画素 (x, y) が保存画像（幅 Ws・高さ Hs）のどの画素か
   function storedIndex(o, x, y, Ws, Hs) {
     switch (o) {
@@ -1245,6 +1261,7 @@
   E.jpegDenoise = function (img, info, opts = {}) {
     const P = { ...E.JPEG_DN, ...opts };
     if (!img || !info || !info.qLuma || opts.scaled) return null;
+    if (info.color && info.color !== 'ycc' && info.color !== 'gray') return null;   // 成分 1 が輝度でない
     const o = info.orientation >= 1 && info.orientation <= 8 ? info.orientation : 1, swap = o >= 5, Ws = info.width, Hs = info.height;
     if ((swap ? Hs : Ws) !== img.w || (swap ? Ws : Hs) !== img.h || img.w * img.h > P.maxPix || Ws < 8 || Hs < 8) return null;
     const n = Ws * Hs, c = img.c, d = img.data, idx = new Int32Array(n), Y = new Float32Array(n), Cb = new Float32Array(n), Cr = new Float32Array(n);
