@@ -4,3 +4,4 @@ node_modules/
 .superpowers/
 bench/out-*.json
 bench/finalize-cache.json
+bench/out-*.jsonl

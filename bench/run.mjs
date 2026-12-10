@@ -1,7 +1,7 @@
 // ベンチマーク: node bench/run.mjs --engine legacy|new [--subset N] [--bases a,b] [--hq] [--out name]
-import { writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
-import { loadImg, rows, truthParams, fileBytes, FIX } from './io.mjs';
+import { loadImg, rows, situationRows, truthParams, fileBytes, FIX } from './io.mjs';
 import { legacyEstimate, legacyGray } from './legacy.js';
 const E = globalThis.SwirlEngine;
 const args = Object.fromEntries(process.argv.slice(2).map((a, i, all) => a.startsWith('--') ? [a.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : true] : null).filter(Boolean));
@@ -20,14 +20,21 @@ export async function estimateWith(engine, y, opts = {}) {
   estimateWith.last = res;
   return res.cands[0] ? res.cands[0].p : null;
 }
+// 推定と正解の違い: 中心のずれ(px)と、回転カーブの相対的な違い（ρ で重み付けした ∫|a_est−a_true| ÷ ∫|a_true|、範囲は正解の影響範囲）
+export function paramErrors(p, t) {
+  const ext = E.extent(t), n = 200; let num = 0, den = 0;
+  for (let i = 0; i < n; i++) { const r = (i + 0.5) / n * ext, a = E.angleAt(t, r), b = E.angleAt(p, r); num += Math.abs(a - b) * r; den += Math.abs(a) * r; }
+  return { centerErr: Math.hypot(p.cx - t.cx, p.cy - t.cy), curveErr: den > 0 ? num / den : 0 };
+}
 export async function evalRow(row, engine, { hq = false, jpegBytes = true } = {}) {
   const y = await loadImg(row.file), o = await loadImg(row.orig), t = truthParams(row, y.w, y.h), m = disk(y.w, y.h, t);
-  const out = { id: row.id, base: row.base, model: row.model, jpeg: row.jpeg };
+  const out = { id: row.id, base: row.base, model: row.model, jpeg: row.jpeg, situation: row.situation, traceExpected: row.traceExpected, n: row.n };
   out.truthSimple = E.psnr(o, E.warp(y, t, -1, 'bilinear').img, m);
   const t0 = Date.now(); const p = await estimateWith(engine, y); out.sec = (Date.now() - t0) / 1000;
   out.est = p ? { model: p.model, A: p.A, xn: p.cx / (y.w - 1), yn: p.cy / (y.h - 1), rn: p.R / Math.min(y.w, y.h) } : null;
   out.estSimple = p ? E.psnr(o, E.warp(y, p, -1, 'bilinear').img, m) : E.psnr(o, y, m);
-  if (engine !== 'legacy' && estimateWith.last) { const L = estimateWith.last; out.noSwirl = L.noSwirl; out.cues = L.cands[0]?.cues; out.cands = L.cands.map(c => ({ np: { ...c.np, knots: c.np.knots ? Array.from(c.np.knots) : undefined }, cues: c.cues, score: c.score, psnr: E.psnr(o, E.warp(y, c.p, -1, 'bilinear').img, m) })); }
+  if (p) Object.assign(out, paramErrors(p, t));
+  if (engine !== 'legacy' && estimateWith.last) { const L = estimateWith.last; out.noSwirl = L.noSwirl; out.estSituation = L.situation; out.trace = L.trace ? { z: L.trace.z, kernel: L.trace.kernel, n: L.trace.n } : null; out.cues = L.cands[0]?.cues; out.cands = L.cands.map(c => ({ np: { ...c.np, knots: c.np.knots ? Array.from(c.np.knots) : undefined }, cues: c.cues, score: c.score, psnr: E.psnr(o, E.warp(y, c.p, -1, 'bilinear').img, m) })); }
   if (hq && E.reconstruct) {
     const jp = row.jpeg && jpegBytes && E.parseJpeg ? E.parseJpeg(fileBytes(row.file)) : null;
     const jopt = jp ? { info: jp, offset: { ox: 0, oy: 0 } } : undefined;
@@ -51,18 +58,39 @@ export function summarize(res, title) {
   }
   return s;
 }
+// 状況別の集計（situations セット用）
+export function summarizeSituations(res, title, base) {
+  const byId = base ? new Map(base.map(r => [r.id, r])) : null;
+  const groups = {};
+  for (const r of res) for (const k of [`sit=${r.situation}`, `split=${TUNE.includes(r.base) ? 'tune' : 'report'}`, `traceExpected=${r.traceExpected}`, 'all']) (groups[k] ||= []).push(r);
+  const pc = (g, f) => (100 * g.filter(f).length / g.length).toFixed(0) + '%';
+  const hasHQ = res.some(r => r.estHQ != null);
+  let s = `\n### ${title}\n\n| group | n | 正解比 −0.5dB | −3dB | −6dB | 中心 10px 超 | 痕跡 z≥閾値 | 痕跡＋中心0.5px・カーブ2% | 単純 中央値 (正解) | 単純 中央値 (推定) |${hasHQ ? ' 高精度 中央値 (推定) |' : ''}${byId ? ' 現行比 単純 | 現行比 高精度 |' : ''} 秒 |\n|---|---|---|---|---|---|---|---|---|---|${hasHQ ? '---|' : ''}${byId ? '---|---|' : ''}---|\n`;
+  for (const [k, g] of Object.entries(groups)) {
+    s += `| ${k} | ${g.length} | ${pc(g, r => r.estSimple >= r.truthSimple - 0.5)} | ${pc(g, r => r.estSimple >= r.truthSimple - 3)} | ${pc(g, r => r.estSimple >= r.truthSimple - 6)} | ${pc(g, r => !(r.centerErr <= 10))} | ${pc(g, r => !!r.trace)} | ${pc(g, r => !!r.trace && r.centerErr <= 0.5 && r.curveErr <= 0.02)} | ${med(g.map(r => r.truthSimple)).toFixed(2)} | ${med(g.map(r => r.estSimple)).toFixed(2)} |`;
+    if (hasHQ) s += ` ${med(g.filter(r => r.estHQ != null).map(r => r.estHQ)).toFixed(2)} |`;
+    if (byId) { const d = (f) => { const v = g.filter(r => byId.has(r.id) && f(r) != null && f(byId.get(r.id)) != null).map(r => f(r) - f(byId.get(r.id))); return v.length ? (med(v) >= 0 ? '+' : '') + med(v).toFixed(2) : '—'; }; s += ` ${d(r => r.estSimple)} | ${d(r => r.estHQ)} |`; }
+    s += ` ${med(g.map(r => r.sec)).toFixed(1)} |\n`;
+  }
+  return s;
+}
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const sel = pick(rows(), { subset: args.subset, bases: args.bases && args.bases.split(',') });
+  const sits = args.set === 'situations';
+  const sel = pick(sits ? situationRows() : rows(), { subset: args.subset, bases: args.bases && args.bases.split(',') });
+  const name = args.out || engine, jl = path.join(path.dirname(FIX), `out-${name}.jsonl`);
+  const done = new Map(existsSync(jl) ? readFileSync(jl, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).map(r => [r.id, r]) : []);
   const res = [];
   for (const [i, row] of sel.entries()) {
-    const r = await evalRow(row, engine, { hq: !!args.hq }); res.push(r);
+    if (done.has(row.id)) { res.push(done.get(row.id)); continue; }
+    const r = await evalRow(row, engine, { hq: !!args.hq }); res.push(r); appendFileSync(jl, JSON.stringify(r) + '\n');
     process.stderr.write(`${i + 1}/${sel.length} ${r.id} truth ${r.truthSimple.toFixed(2)} est ${r.estSimple.toFixed(2)}${r.truthHQ != null ? ` hq ${r.truthHQ.toFixed(2)}` : ''} ${r.sec.toFixed(1)}s\n`);
   }
-  const name = args.out || engine;
   writeFileSync(path.join(path.dirname(FIX), `out-${name}.json`), JSON.stringify(res));
   const title = `${name} (${new Date().toISOString().slice(0, 10)}, n=${res.length}${args.subset ? ', subset' : ''})`;
   const file = path.join(path.dirname(FIX), 'RESULTS.md');
   const prev = existsSync(file) ? readFileSync(file, 'utf8') : '# ベンチマーク結果\n\n指標: 渦の円内のPSNR(dB)。「within −0.5dB」は推定パラメータで戻した結果が正解パラメータで戻した結果から0.5dB以内に入った割合。tune=重み調整に使った写真(astronaut, coffee)、report=調整に使っていない写真(chelsea, camera)。\n';
-  writeFileSync(file, prev + summarize(res, title));
-  console.log(summarize(res, title));
+  const base = args.base && existsSync(path.join(path.dirname(FIX), `out-${args.base}.json`)) ? JSON.parse(readFileSync(path.join(path.dirname(FIX), `out-${args.base}.json`), 'utf8')) : null;
+  const text = sits ? summarizeSituations(res, title, base) : summarize(res, title);
+  writeFileSync(file, prev + text);
+  console.log(text);
 }

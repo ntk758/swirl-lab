@@ -19,3 +19,29 @@ test('exp fixture inverts with true params', async () => {
   const p = truthParams(row, y.w, y.h);
   assert.ok(E.psnr(o, E.warp(y, p, -1, 'bilinear').img, diskMask(y.w, y.h, p.cx, p.cy, p.R)) > 28);
 });
+
+// 状況別フィクスチャ（bench/make_fixtures.py --situations）
+import { situationRows } from '../bench/io.mjs';
+const sitRow = (stem, situation) => { const r = situationRows().find(r => r.stem === stem && r.situation === situation); if (!r) throw new Error('no situation row ' + stem + ' ' + situation); return r; };
+for (const [stem, sit, kernel, thr] of [['astronaut_quad_360_n', 'png', 'bilinear', 45], ['coffee_lin_360_p', 'bicubic', 'bicubic', 45], ['chelsea_quad_720_n', 'rs075', 'bilinear', 30]]) {
+  test(`situation fixture ${stem} ${sit} matches engine forward model`, async () => {
+    const row = sitRow(stem, sit), y = await loadImg(row.file), o = await loadImg(row.orig);
+    assert.equal(o.w, y.w); assert.equal(o.h, y.h);
+    const p = truthParams(row, y.w, y.h), f = E.warp(o, p, 1, kernel).img;
+    const v = E.psnr(f, y, diskMask(y.w, y.h, p.cx, p.cy, p.R));
+    assert.ok(v > thr, `psnr ${v.toFixed(2)}`);
+  });
+}
+test('situation stack2png equals quad A/2 applied twice', async () => {
+  const row = sitRow('astronaut_quad_720_p', 'stack2png'), y = await loadImg(row.file), o = await loadImg(row.orig);
+  assert.equal(row.n, 2);
+  const t = truthParams(row, y.w, y.h), half = { ...t, A: t.A / 2 };
+  const f = E.warp(E.warp(o, half, 1).img, half, 1).img;
+  const v = E.psnr(f, y, diskMask(y.w, y.h, t.cx, t.cy, t.R));
+  assert.ok(v > 45, `psnr ${v.toFixed(2)}`);
+});
+test('situation set has 416 rows and traceExpected follows the scoring rule', () => {
+  const rs = situationRows();
+  assert.equal(rs.length, 416);
+  for (const r of rs) assert.equal(r.traceExpected, ['png', 'q90', 'q75', 'bicubic', 'bspline'].includes(r.situation), r.id);
+});

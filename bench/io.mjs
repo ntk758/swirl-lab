@@ -21,3 +21,6 @@ export function fileBytes(file) { return new Uint8Array(readFileSync(path.join(F
 export function truthParams(row, w, h) {
   return E.toPixel({ model: row.truthModel, A: row.A, xn: row.xn, yn: row.yn, rn: row.rn, k: row.k }, w, h);
 }
+let sitManifest = null;
+export function situationRows() { return sitManifest ??= JSON.parse(readFileSync(path.join(FIX, 'situations.json'), 'utf8')); }
+export function situationRow(id) { const r = situationRows().find(r => r.id === id); if (!r) throw new Error('no situation ' + id); return r; }
