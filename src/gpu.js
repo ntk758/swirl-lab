@@ -172,7 +172,7 @@ void main() {
     };
 
     api.reconstruct = async function (y, p, opts = {}) {
-      const { kernel = 'bilinear', iters = E.RECON.iters, lambda = E.RECON.lambda, huber = E.RECON.huber, jpeg, onProgress } = opts;
+      const { kernel = 'bilinear', iters = E.RECON.iters, lambda = E.RECON.lambda, huber = E.RECON.huber, onProgress } = opts;
       if (api.lost || gl.isContextLost()) throw lostErr();
       const init = E.reconInit(y, p, opts), { reg } = init, wb = workBox(reg, y.w, y.h), W = wb.x1 - wb.x0, H = wb.y1 - wb.y0;
       if (W * H > MAX_REGION || y.w < 2 || y.h < 2) throw Object.assign(new Error('region too large for GPU'), { code: 'TOO_LARGE' });
@@ -186,20 +186,13 @@ void main() {
       const x0 = toRGBA(init.x, wb);
       let tX = tex(W, H, 'rgba', x0), tX2 = tex(W, H, 'rgba'), tZ = tex(W, H, 'rgba', x0), tZ2 = tex(W, H, 'rgba');
       const tAz = tex(W, H, 'rgba'), tR = tex(W, H, 'rgba'), tG = tex(W, H, 'rgba');
-      let tY = tex(W, H, 'rgba', toRGBA(y, wb));
+      const tY = tex(W, H, 'rgba', toRGBA(y, wb));
       const all = () => [tSt, tEn, tX, tX2, tZ, tZ2, tAz, tR, tG, tY];
       const betas = E.fistaBetas(iters);
       const passAR = () => { gl.useProgram(P.ar.pr); setCommon(P.ar.loc, p, y, wb, reg); bindTex(P.ar.loc, 'uZ', 0, tZ); bindTex(P.ar.loc, 'uY', 1, tY); gl.uniform1i(P.ar.loc.uKernel, kernel === 'bicubic' ? 1 : 0); gl.uniform1f(P.ar.loc.uSign, 1); target(W, H, tAz, tR); draw(); };
       try {
         for (let it = 0; it < iters; it++) {
           passAR();
-          if (jpeg && it >= E.RECON.jStart && (it - E.RECON.jStart) % E.RECON.jEvery === 0) {
-            // JPEG の量子化区間への射影は CPU で（4回程度なので読み戻しの負担は小さい）
-            const xNow = fromRGBA(readRGBA(tX, W, H), y, wb), Az = fromRGBA(readRGBA(tAz, W, H), xNow, wb);
-            const yEff = E.jpegProject(Az, y, jpeg.info, jpeg.offset, reg);
-            gl.deleteTexture(tY); tY = tex(W, H, 'rgba', toRGBA(yEff, wb));
-            passAR();
-          }
           gl.useProgram(P.b.pr); bindTex(P.b.loc, 'uRr', 0, tR); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tSt); gl.uniform1i(P.b.loc.uSt, 1);
           bindTex(P.b.loc, 'uEn', 2, tEn); gl.uniform1i(P.b.loc.uWbW, W); target(W, H, tG); draw();
           gl.useProgram(P.u.pr); setCommon(P.u.loc, p, y, wb, reg); bindTex(P.u.loc, 'uZ', 0, tZ); bindTex(P.u.loc, 'uX', 1, tX); bindTex(P.u.loc, 'uG', 2, tG);

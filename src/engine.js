@@ -830,12 +830,13 @@
   // 掃引（bench/sweep_recon.mjs、調整用写真16行・正解パラメータ）: 縮小なしは λ=0.5/δ=8/120回 が既定(1/4/60)比 +1.00dB だが
   // 縮小ありでは −0.41dB。λ=2 は逆（縮小あり +0.36、なし −0.5〜−1.0）。痕跡が有意＝縮小されていない画像と分かった時だけ
   // λ=0.5 を使い、それ以外は両方で損しない 1/8/120（なし +0.27、あり +0.04）。双3次で戻すのは、双線形で作った画像で −1.1dB。
-  E.RECON = { iters: 120, lambda: 1, huber: 8, jStart: 20, jEvery: 10 };
+  E.RECON = { iters: 120, lambda: 1, huber: 8 };
   E.RECON_BY_SITUATION = { trace: { lambda: 0.5, huber: 8, iters: 120 } };
   // JPEG の品質ごと（品質の階段の掃引、台帳 Task 2）: 高精度復元は渦をかけた時の補間のぼけを戻す計算なので、
   // JPEG の量子化ノイズも持ち上げる。品質が低いほど正則化を強める。q≥90 は既定のまま（痕跡ありの λ0.5 もそのまま）。
   // 実測（既定 λ1 比）: q75 λ2 +0.12〜+0.23、q50 λ3 +0.25〜+0.50、q20 λ4 +0.43〜+0.74 dB。q≤85 で λ0.5 は −0.26〜−0.72。
-  E.RECON_BY_JPEG = [{ maxQ: 34, lambda: 4 }, { maxQ: 69, lambda: 3 }, { maxQ: 89, lambda: 2 }];
+  // 品質の階段の全 84 行（台帳 Task 2）: q80〜89 の λ2 は確認用で −0.08（最小 −0.40）だったので既定のままにした。
+  E.RECON_BY_JPEG = [{ maxQ: 34, lambda: 4 }, { maxQ: 69, lambda: 3 }, { maxQ: 79, lambda: 2 }];
   E.reconOpts = (situation, jpegProfile) => {
     const j = jpegProfile && jpegProfile.usable ? E.RECON_BY_JPEG.find(t => jpegProfile.quality <= t.maxQ) : null;
     if (j) return { lambda: j.lambda, huber: 8, iters: 120 };
@@ -855,13 +856,12 @@
     return { reg, m, cov, x, tau: 1 / (covMax + 8 * lambda / huber) };
   };
   E.reconstruct = function (y, p, opts = {}) {
-    const { kernel = 'bilinear', iters = E.RECON.iters, lambda = E.RECON.lambda, huber = E.RECON.huber, jpeg, onProgress } = opts;
+    const { kernel = 'bilinear', iters = E.RECON.iters, lambda = E.RECON.lambda, huber = E.RECON.huber, onProgress } = opts;
     const { w, h, c } = y, { reg, m, cov, x, tau } = E.reconInit(y, p, opts), { x0, y0, x1, y1 } = reg;
-    let z = E.cloneImg(x), yEff = y; const betas = E.fistaBetas(iters);
+    const z = E.cloneImg(x), yEff = y; const betas = E.fistaBetas(iters);
     const Az = E.newImg(w, h, c), r = E.newImg(w, h, c), g = E.newImg(w, h, c), tv = new Float32Array(w * h * c), xNew = E.cloneImg(x);
     for (let it = 0; it < iters; it++) {
       E.opA(z, p, kernel, reg, Az);
-      if (jpeg && it >= E.RECON.jStart && (it - E.RECON.jStart) % E.RECON.jEvery === 0 && E.jpegProject) yEff = E.jpegProject(Az, y, jpeg.info, jpeg.offset, reg);
       for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { const i = yy * w + xx, mm = m[i]; for (let k = 0; k < c; k++) r.data[i * c + k] = mm * (Az.data[i * c + k] - yEff.data[i * c + k]); }
       E.opB(r, p, kernel, reg, g);
       tvGrad(z, huber, reg, tv);
@@ -1159,26 +1159,7 @@
     // なお JPEG ファイルそのものなら格子は定義上 (0,0)。これは「一度JPEGだった画像」を見分ける診断用。
     return { ox: (8 - bx.k) & 7, oy: (8 - by.k) & 7, conf: Math.min(bx.conf, by.conf) };
   };
-  // z（今の推定に渦をかけた画像）の輝度を、入力 JPEG の量子化区間へ射影したものを返す（色は輝度差を足して保つ）
-  E.jpegProject = function (z, yRef, info, off, reg) {
-    const { w, h, c } = z, out = E.cloneImg(z), q = info.qLuma, bz = new Float64Array(64), by = new Float64Array(64), Fz = new Float64Array(64), Fy = new Float64Array(64), d = new Float64Array(64);
-    if (c !== 3) return out;
-    const gx0 = (off.ox ? 8 - off.ox : 0), gy0 = (off.oy ? 8 - off.oy : 0);
-    const bxa = Math.max(gx0, gx0 + Math.floor((reg.x0 - gx0) / 8) * 8), bya = Math.max(gy0, gy0 + Math.floor((reg.y0 - gy0) / 8) * 8);
-    for (let Y0 = bya; Y0 + 8 <= Math.min(h, reg.y1 + 8); Y0 += 8) for (let X0 = bxa; X0 + 8 <= Math.min(w, reg.x1 + 8); X0 += 8) {
-      for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) { const o = ((Y0 + j) * w + X0 + i) * 3; bz[j * 8 + i] = lumaAt(z.data, o) - 128; by[j * 8 + i] = lumaAt(yRef.data, o) - 128; }
-      E.dct8x8(bz, Fz); E.dct8x8(by, Fy);
-      let changed = false;
-      for (let k = 0; k < 64; k++) {
-        const qk = q[k], n = Math.round(Fy[k] / qk), lo = (n - 0.5) * qk, hi = (n + 0.5) * qk, v = Math.min(hi, Math.max(lo, Fz[k]));
-        d[k] = v - Fz[k]; if (d[k] !== 0) changed = true;
-      }
-      if (!changed) continue;
-      E.idct8x8(d, bz);
-      for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) { const o = ((Y0 + j) * w + X0 + i) * 3, dv = bz[j * 8 + i]; out.data[o] += dv; out.data[o + 1] += dv; out.data[o + 2] += dv; }
-    }
-    return out;
-  };
+  // 旧「JPEGの量子化の制約（実験的）」の射影は、実測 −0.12dB で品質に応じた正則化（E.reconOpts）に置き換えて外した。
 
   // JPEG の品質などのまとめ。usable=false（アプリが縮小した・大きさが合わない）の時は、JPEG 向けの設定を使わない
   // （縮小で JPEG のノイズは弱まり、量子化の格子も合わなくなる）。
@@ -1195,7 +1176,9 @@
   // 色: 4:2:0 の色は 2×2 の中の配り方が決まらず、区間に合わせると悪化した（台帳）ので、復元した輝度を手がかりに
   //   guided filter（局所的に 色 = a·輝度 + b）で整える。半径 1 より大きいと模様を壊した。
   // 実測（試作）: 入力の領域で輝度 +0.2〜+0.85 dB、色 +0.17 dB。
-  E.JPEG_DN = { lam: 0.03, delta: 8, iters: 60, r: 1, eps: 25, maxPix: 4e6 };
+  // maxQuality: 品質の階段（台帳 Task 3 のゲート）で、渦を戻した後の単純逆変換の差は品質 95〜20 で中央値 −0.01〜+0.08 dB
+  // （入力の領域では +0.16〜+0.72 dB）。目に見えるブロックが出る品質 80 以下だけで使う。高精度復元の入力に使うのは −0.0〜−0.12 dB で不採用。
+  E.JPEG_DN = { lam: 0.03, delta: 8, iters: 60, r: 1, eps: 25, maxPix: 4e6, maxQuality: 80 };
   // EXIF の向き o で、表示の画素 (x, y) が保存画像（幅 Ws・高さ Hs）のどの画素か
   function storedIndex(o, x, y, Ws, Hs) {
     switch (o) {
