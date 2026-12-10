@@ -154,3 +154,31 @@ test('gray and odd sizes', async () => {
   for (let yy = 0; yy < y.h; yy++) for (let xx = 0; xx < y.w; xx++) if ((xx >= x0 || yy >= y0)) { const L = i => 0.299 * i[0] + 0.587 * i[1] + 0.114 * i[2], o = (yy * y.w + xx) * 3; if (Math.abs(L(d.data.subarray(o, o + 3)) - L(y.data.subarray(o, o + 3))) > 1e-3) same = false; }
   assert.ok(same, 'edge pixels outside full blocks changed (luma)');
 });
+
+// ---- 品質に応じた高精度復元の設定 ----
+const profOf = async (row, extra = {}) => { const y = await loadDisplay(row.file); return { y, prof: E.jpegProfile(E.parseJpeg(fileBytes(row.file)), { scaled: false, w: y.w, h: y.h, ...extra }) }; };
+test('low quality jpeg strengthens regularization', async () => {
+  const { prof } = await profOf(lad('coffee_lin_360_p', 50));
+  assert.ok(prof.usable && prof.quality <= 55, JSON.stringify(prof));
+  assert.ok(E.reconOpts('notrace', prof).lambda > 1);
+  assert.ok(E.reconOpts('trace', prof).lambda > 1, 'trace λ0.5 must not apply to low-quality JPEG');
+});
+test('high quality and png keep defaults', async () => {
+  const { prof } = await profOf(lad('coffee_lin_360_p', 95));
+  assert.deepEqual(E.reconOpts('notrace', prof), {});
+  assert.deepEqual(E.reconOpts('notrace', null), {});
+  assert.deepEqual(E.reconOpts('trace', prof), E.reconOpts('trace'));
+  assert.equal(E.jpegProfile(null, {}), null);
+});
+test('scaled photo keeps default settings', async () => {
+  const { prof } = await profOf(lad('coffee_lin_360_p', 40), { scaled: true });
+  assert.equal(prof.usable, false);
+  assert.deepEqual(E.reconOpts('notrace', prof), {});
+});
+test('jpeg settings beat defaults at truth on low quality', async () => {
+  for (const stem of ['astronaut_exp_10_p', 'coffee_quad_720_p']) {
+    const row = lad(stem, 40), { y, prof } = await profOf(row), o = await loadImg(row.orig), t = truthParams(row, y.w, y.h), m = diskMask(y.w, y.h, t.cx, t.cy, t.R);
+    const gain = E.psnr(o, E.reconstruct(y, t, E.reconOpts('notrace', prof)).x, m) - E.psnr(o, E.reconstruct(y, t).x, m);
+    assert.ok(gain >= 0.2, `${row.id}: ${gain.toFixed(3)} dB`);
+  }
+});

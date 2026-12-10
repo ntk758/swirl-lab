@@ -832,7 +832,15 @@
   // λ=0.5 を使い、それ以外は両方で損しない 1/8/120（なし +0.27、あり +0.04）。双3次で戻すのは、双線形で作った画像で −1.1dB。
   E.RECON = { iters: 120, lambda: 1, huber: 8, jStart: 20, jEvery: 10 };
   E.RECON_BY_SITUATION = { trace: { lambda: 0.5, huber: 8, iters: 120 } };
-  E.reconOpts = situation => ({ ...(E.RECON_BY_SITUATION[situation] || {}) });
+  // JPEG の品質ごと（品質の階段の掃引、台帳 Task 2）: 高精度復元は渦をかけた時の補間のぼけを戻す計算なので、
+  // JPEG の量子化ノイズも持ち上げる。品質が低いほど正則化を強める。q≥90 は既定のまま（痕跡ありの λ0.5 もそのまま）。
+  // 実測（既定 λ1 比）: q75 λ2 +0.12〜+0.23、q50 λ3 +0.25〜+0.50、q20 λ4 +0.43〜+0.74 dB。q≤85 で λ0.5 は −0.26〜−0.72。
+  E.RECON_BY_JPEG = [{ maxQ: 34, lambda: 4 }, { maxQ: 69, lambda: 3 }, { maxQ: 89, lambda: 2 }];
+  E.reconOpts = (situation, jpegProfile) => {
+    const j = jpegProfile && jpegProfile.usable ? E.RECON_BY_JPEG.find(t => jpegProfile.quality <= t.maxQ) : null;
+    if (j) return { lambda: j.lambda, huber: 8, iters: 120 };
+    return { ...(E.RECON_BY_SITUATION[situation] || {}) };
+  };
   // 反復の準備（CPU/GPU 共通）: データとして使える画素 m、被覆率 cov、初期値 x（単純な逆変換＋穴埋め）、刻み tau
   E.reconInit = function (y, p, opts = {}) {
     const { kernel = 'bilinear', lambda = E.RECON.lambda, huber = E.RECON.huber } = opts;
@@ -1172,6 +1180,14 @@
     return out;
   };
 
+  // JPEG の品質などのまとめ。usable=false（アプリが縮小した・大きさが合わない）の時は、JPEG 向けの設定を使わない
+  // （縮小で JPEG のノイズは弱まり、量子化の格子も合わなくなる）。
+  E.jpegProfile = function (info, { scaled = false, w, h } = {}) {
+    if (!info || !info.qLuma) return null;
+    const o = info.orientation >= 5 && info.orientation <= 8, W = o ? info.height : info.width, H = o ? info.width : info.height;
+    const usable = !scaled && (w == null || (W === w && H === h));
+    return { usable, reason: scaled ? '大きな画像を縮小して処理しているため' : usable ? '' : '画像の大きさがJPEGの記録と一致しないため', quality: info.quality, sampling: info.sampling, orientation: info.orientation || 1 };
+  };
   // ---- 入力の JPEG ノイズ除去（表示用）----
   // 輝度: 量子化番号 n を復号済みの画素から読み直し（DCT して Q で割り丸める。jpeglib の正解と 99% 以上一致）、
   //   min_Y  λ·HuberTV(Y) + Σ_k (6/Q_k²)(F_k(Y) − n_k Q_k)²  s.t.  F_k(Y) ∈ [(n_k−½)Q_k, (n_k+½)Q_k]
