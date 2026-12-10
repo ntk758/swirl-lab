@@ -14,6 +14,7 @@
   const ap = { model: 'exp', A: 10, xn: .5, yn: .5, rn: .4, k: 1 };          // かける側（自分でかけるモード）
   const U = { model: 'exp', A: 0, xn: .5, yn: .5, rn: .4, k: 1, knots: null }; // 戻す側
   let linked = true, hq = null, view = 'simple', holdCompare = false, runToken = 0, lastCands = [], userLoaded = false, gen = 0;
+  let imgSituation = null, stopFlag = false; // imgSituation: 自動推定で分かった画像の状況（'trace' = 縮小されていない）。高精度復元の設定に使う
 
   // ---- 画像ユーティリティ ----
   const imgFromCanvas = (c) => { const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, im = E.newImg(c.width, c.height, 3); for (let i = 0; i < c.width * c.height; i++) for (let k = 0; k < 3; k++) im.data[i * 3 + k] = d[i * 4 + k]; return im; };
@@ -36,7 +37,7 @@
     gen++; clearTimeout(fullTimer); orig = im; const [pw, ph] = fit(im.w, im.h, PREV); origPrev = pw === im.w && ph === im.h ? im : resizeImg(im, pw, ph);
     for (const c of [cvS, cvR]) { c.width = pw; c.height = ph; }
     $('loadNote').hidden = !note; $('loadNote').textContent = note || '';
-    hq = null; lastCands = []; $('cands').hidden = true; $('autoResult').textContent = ''; $('curveBox').hidden = true; runToken++;
+    hq = null; lastCands = []; imgSituation = null; $('cands').hidden = true; $('autoResult').textContent = ''; $('curveBox').hidden = true; runToken++;
     linked = true; U.model = mode === 'self' ? ap.model === 'free2' ? 'quad' : ap.model : U.model; U.knots = null; U.A = 0;
     syncControls(); rebuildSwirl(true);
   }
@@ -194,7 +195,7 @@
   const hold = v => () => { holdCompare = v; schedule(); };
   cvR.addEventListener('pointerdown', hold(true)); ['pointerup', 'pointerleave', 'pointercancel'].forEach(t => cvR.addEventListener(t, hold(false)));
   function setMode(m) {
-    mode = m; runToken++; gen++; clearTimeout(fullTimer);
+    mode = m; runToken++; gen++; clearTimeout(fullTimer); imgSituation = null;
     $('modeSelf').setAttribute('aria-pressed', m === 'self'); $('modeGiven').setAttribute('aria-pressed', m === 'given');
     $('capRestore').textContent = m === 'self' ? '押している間は元画像を表示' : '押している間は入力画像を表示';
     if (m === 'given') { linked = false; Object.assign(U, { xn: ap.xn, yn: ap.yn, rn: ap.rn, k: ap.k }); } else linked = true;
@@ -225,19 +226,43 @@
   const fmtA = np => np.model === 'exp' ? `強さ ${np.A.toFixed(1)}` : `中心の回転 ${(np.A * 180 / Math.PI).toFixed(0)}°`;
   async function autoRestore() {
     if (!orig) return;
-    resetPool(); const token = ++runToken, prog = $('autoProg');
+    resetPool(); const token = ++runToken, prog = $('autoProg'), stopBtn = $('stopBtn');
     $('autoBtn').disabled = true; prog.hidden = false; prog.value = 0; $('cands').hidden = true;
-    const steps = { centers: [0.05, '渦の中心を2つの方法で探しています…'], fit: [0.35, '式と向き・強さ・半径を合わせています…'], free: [0.6, '自由カーブを当てはめています…'], refine: [0.75, '候補を細かく詰めて、3つの観点で比べています…'], final: [0.9, '一番の候補を高い解像度で仕上げています…'] };
+    stopFlag = false; stopBtn.hidden = false; stopBtn.disabled = false;
+    const steps = { centers: [0.05, '渦の中心を2つの方法で探しています…'], fit: [0.35, '式と向き・強さ・半径を合わせています…'], free: [0.6, '自由カーブを当てはめています…'], refine: [0.75, '候補を細かく詰めて、3つの観点で比べています…'], final: [0.85, '一番の候補を高い解像度で仕上げています…'], trace: [0.92, '加工時の補間の痕跡を照合しています…'], smooth: [0.95, '復元のなめらかさで詰めています（痕跡の照合の足場）…'] };
+    // なめらかさ詰めの復元: GPU があれば GPU、無ければ Worker の CPU
+    const recon = async (yy, p, o) => {
+      if (gpu === undefined) gpu = createGpu();
+      if (gpu && !gpu.lost) { try { return await gpu.reconstruct(yy, p, o); } catch (e) { if (e.code === 'CONTEXT_LOST') gpu = null; else if (e.code !== 'TOO_LARGE') console.warn(e); } }
+      const yc = { ...yy, data: Float32Array.from(yy.data) };
+      return call(getPool()[0], { op: 'recon', y: yc, p, opts: o }, null, [yc.data.buffer]);
+    };
     try {
       $('autoResult').textContent = '準備しています…';
       const y = await getSwFull(); if (token !== runToken) return;
-      const res = await E.estimate(y, { autoCenter: $('autoCenter').checked, hint: { xn: U.xn, yn: U.yn } }, poolRunner, s => { if (token !== runToken) return; prog.value = steps[s][0]; $('autoResult').textContent = steps[s][1]; });
+      const traceUsable = !(mode === 'given' && scaled); // アプリが縮小した写真では痕跡は消えている
+      const res = await E.estimate(y, { autoCenter: $('autoCenter').checked, hint: { xn: U.xn, yn: U.yn }, scaled: !traceUsable, recon, shouldStop: () => stopFlag || token !== runToken }, poolRunner, s => { if (token !== runToken) return; prog.value = steps[s][0]; $('autoResult').textContent = steps[s][1]; });
       if (token !== runToken) return;
-      prog.value = 1; lastCands = res.cands.slice(0, 6);
+      prog.value = 1; lastCands = res.cands.slice(0, 6); lastRes = { ...res, traceUsable, stopped: stopFlag };
+      imgSituation = res.situation;
       renderCands(res);
       choose(0, res.noSwirl);
     } catch (e) { if (!e.cancelled) { $('autoResult').textContent = '推定に失敗しました: ' + e.message; console.error(e); } }
-    finally { if (token === runToken) { $('autoBtn').disabled = false; prog.hidden = true; } }
+    finally { if (token === runToken) { $('autoBtn').disabled = false; prog.hidden = true; stopBtn.hidden = true; } }
+  }
+  let lastRes = null;
+  $('stopBtn').addEventListener('click', () => { stopFlag = true; $('stopBtn').disabled = true; $('autoResult').textContent = '止めています（今の最良の候補を使います）…'; });
+  // 推定の状況（補間の痕跡）を言葉にする
+  function situationText(res, i) {
+    if (!res) return '';
+    if (i === 0 && res.trace) {
+      const n = res.trace.n;
+      return `加工時の補間の痕跡と一致しました（確からしさ z=${res.trace.z.toFixed(1)}）。中心と強さを痕跡で仕上げました。` + (n > 1 ? `同じ設定で${n}回重ねがけされた痕跡です。回転カーブを${n}倍して戻しています。` : '');
+    }
+    if (res.trace) return '補間の痕跡と一致したのは候補1です。この候補は痕跡では確かめていません。';
+    if (!res.traceUsable) return '大きな画像を縮小して処理したため、加工時の補間の痕跡は使っていません。数%のずれが残ることがあります。';
+    if (res.stopped) return '途中で止めたため、補間の痕跡の照合は終わっていません。';
+    return '補間の痕跡は見つかりませんでした（縮小・再圧縮された可能性）。輪郭の減り方で推定した値です。数%のずれが残ることがあります。';
   }
   function renderCands(res) {
     const box = $('cands'); box.innerHTML = '';
@@ -258,10 +283,12 @@
     Object.assign(U, { model: c.np.model, A: c.np.A, xn: c.np.xn, yn: c.np.yn, rn: c.np.rn, k: c.np.k || 1, knots: c.np.knots ? Float64Array.from(c.np.knots) : null });
     syncControls(); hq = null; setView('simple');
     const cu = c.cues, pct = v => ((1 - v) * 100).toFixed(0);
+    const sitLine = lastRes ? `<br><span id="situation" class="${i === 0 && lastRes.trace ? 'ok' : 'hint'}">${situationText(lastRes, i)}</span>` : '';
     let t = '';
     if (noSwirl) t += `<span class="warn">渦が見つからないか、ごく弱い渦です（自信なし）。下の候補は参考として表示しています。</span><br>`;
     t += `推定 <strong id="estModel">${MODEL_JA[c.np.model]}</strong>・${c.np.A < 0 ? '逆回り' : '正回り'}・<strong>${fmtA(c.np)}</strong>・中心 <strong id="estCenter">(${(c.np.xn * 100).toFixed(1)}%, ${(c.np.yn * 100).toFixed(1)}%)</strong>・半径 <strong>${(c.np.rn * 100).toFixed(1)}%</strong>${c.np.k !== 1 ? `・縦の伸び ${(+c.np.k).toFixed(2)}` : ''}`;
-    t += `<br><span class="hint">根拠: 渦の範囲の輪郭 −${pct(cu.c1local)}%・渦の名残 ${(cu.c2 * 100).toFixed(0)}%・輪のずれ ${(cu.c3 * 100).toFixed(0)}%（後ろ2つは戻す前を100%とした残り）</span>`;
+    t += sitLine;
+    if (cu) t += `<br><span class="hint">根拠: 渦の範囲の輪郭 −${pct(cu.c1local)}%・渦の名残 ${(cu.c2 * 100).toFixed(0)}%・輪のずれ ${(cu.c3 * 100).toFixed(0)}%（後ろ2つは戻す前を100%とした残り）</span>`;
     if (mode === 'self') t += `<br>答え　${ap.model === 'free2' ? 'GIMP式を2回重ねがけ' : MODEL_JA[ap.model]}・${fmtA({ model: ap.model === 'free2' ? 'quad' : ap.model, A: ap.A })}・中心 (${(ap.xn * 100).toFixed(1)}%, ${(ap.yn * 100).toFixed(1)}%)・半径 ${(ap.rn * 100).toFixed(1)}%`;
     $('autoResult').innerHTML = t; $('curveBox').hidden = false; schedule();
   }
@@ -287,8 +314,9 @@
       const onProgress = f => { if (token === runToken) prog.value = f; };
       let r, engine = 'CPU';
       if (gpu === undefined) gpu = createGpu();
-      if (gpu && !gpu.lost) { try { r = await gpu.reconstruct(y, p, { jpeg, onProgress }); engine = 'GPU'; } catch (e) { if (!['CONTEXT_LOST', 'TOO_LARGE'].includes(e.code)) console.warn(e); if (e.code === 'CONTEXT_LOST') gpu = null; } }
-      if (!r) { const w = getPool()[0], yc = { ...y, data: Float32Array.from(y.data) }; r = await call(w, { op: 'recon', y: yc, p, opts: { jpeg } }, onProgress, [yc.data.buffer]); }
+      const ro = E.reconOpts(imgSituation);
+      if (gpu && !gpu.lost) { try { r = await gpu.reconstruct(y, p, { ...ro, jpeg, onProgress }); engine = 'GPU'; } catch (e) { if (!['CONTEXT_LOST', 'TOO_LARGE'].includes(e.code)) console.warn(e); if (e.code === 'CONTEXT_LOST') gpu = null; } }
+      if (!r) { const w = getPool()[0], yc = { ...y, data: Float32Array.from(y.data) }; r = await call(w, { op: 'recon', y: yc, p, opts: { ...ro, jpeg } }, onProgress, [yc.data.buffer]); }
       if (token !== runToken) return;
       hq = { x: r.x, coverage: r.coverage, key, prev: resizeImg(r.x, swPrev.w, swPrev.h), psnr: null };
       if (mode === 'self') { const pa = applyPixel(orig.w, orig.h); hq.psnr = E.psnr(orig, r.x, disk(orig.w, orig.h, pa)); }

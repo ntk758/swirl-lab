@@ -636,6 +636,9 @@
   E.estimate = async function (img, { autoCenter = true, hint, scaled = false, recon, shouldStop } = {}, makeRunner = E.localRunner, onProgress = () => {}) {
     const L = E.ESTIMATE_LEVELS, [gc, glo, gmid, gf, ghi] = E.grayPyramid(img, [L.c, L.lo, L.mid, L.f, L.hi]);
     const run = await makeRunner({ c: gc, lo: glo, mid: gmid, f: gf, hi: ghi });
+    const stop = () => !!(shouldStop && shouldStop());
+    // 途中で止めた時: 当てはめ済みの候補をそのまま返す（3観点の根拠 cues はまだ無い）
+    const early = list => ({ noSwirl: !list.length || list[0].c1 >= 1, situation: 'notrace', trace: null, cands: list.map(f => ({ p: E.toPixel(f, img.w, img.h), np: f, score: f.c1, cues: null })) });
     onProgress('centers');
     let centers;
     if (autoCenter) {
@@ -648,8 +651,10 @@
     onProgress('fit');
     const fits = await run(centers.flatMap(c => ['exp', 'quad', 'lin'].map(model => ({ kind: 'fit', level: 'lo', cand: c, model }))));
     fits.sort((a, b) => a.c1 - b.c1);
+    if (stop()) return early(fits);
     onProgress('free');
     const [free] = await run([{ kind: 'free', level: 'lo', init: fits[0] }]);
+    if (stop()) return early(fits);
     // 上位候補（中心が近いものは1つに）＋自由カーブを中解像度で詰めて多角的に評価
     const top = [];
     for (const f of fits) { if (top.filter(t => Math.hypot(t.xn - f.xn, t.yn - f.yn) < 0.05).length < 3) top.push(f); if (top.length >= 5) break; }
@@ -657,12 +662,11 @@
     const refined = await run([...top, free].map(np => ({ kind: 'refine', level: 'mid', np })));
     const ranked = E.rank(refined);
     // 最終詰め: 1位の候補だけを高解像度（長辺640px・ぼかし弱め）で詰める。細い線の多い画像で効く
-    if (ranked[0]) { onProgress('final'); const [fin] = await run([{ kind: 'refine', level: 'hi', np: ranked[0].p }]); ranked[0] = { ...ranked[0], p: fin.p }; }
+    if (ranked[0] && !stop()) { onProgress('final'); const [fin] = await run([{ kind: 'refine', level: 'hi', np: ranked[0].p }]); ranked[0] = { ...ranked[0], p: fin.p }; }
     const best = ranked[0];
     // 渦だと言える根拠が弱い（輪郭がほとんど減らない）か、独立した手がかりと矛盾する（輪のつながりが悪化）なら「自信なし」
     const noSwirl = !best || best.cues.c1local > WEIGHTS.noSwirl || best.cues.c3 > WEIGHTS.c3veto;
     let cands = ranked.map(r => ({ p: E.toPixel(r.p, img.w, img.h), np: r.p, score: r.score, cues: r.cues })), trace = null;
-    const stop = () => !!(shouldStop && shouldStop());
     // 精密段階（縮小されていない画像だけ）: 中心が 0.03 以上離れた上位候補ごとに、
     // ① そのまま痕跡で仕上げ → ② 有意でなければなめらかさ詰めを足場にしてもう一度。痕跡が有意になった候補だけ値を置き換える。
     if (!scaled && cands.length && !stop()) {
@@ -681,18 +685,21 @@
         for (const h of hits) { h.J = await jOf(h.np, region); if (h.J <= 1.02 * j0 && (!bestHit || h.J < bestHit.J)) bestHit = h; }
         return bestHit;
       };
+      // 安い順に: まず全候補でそのまま痕跡の仕上げ。どれも有意でなければ、上位 E.SMOOTH.cands 個だけなめらかさ詰めを足場にもう一度
       for (const c of picks) {
         if (stop()) break;
         onProgress('trace');
-        let tr = await traceAt(c.np);
-        if (!tr && E.SMOOTH.enabled && !stop()) {
-          onProgress('smooth');
-          const sm = await E.smoothRefine(yw, c.np, { recon: reconFn, shouldStop: stop });
-          if (stop()) break;
-          onProgress('trace');
-          tr = await traceAt(sm);
-        }
+        const tr = await traceAt(c.np);
         if (tr) c.trace = tr;
+      }
+      if (E.SMOOTH.enabled && !picks.some(c => c.trace)) for (const c of picks.slice(0, E.SMOOTH.cands)) {
+        if (stop()) break;
+        onProgress('smooth');
+        const sm = await E.smoothRefine(yw, c.np, { recon: reconFn, shouldStop: stop });
+        if (stop()) break;
+        onProgress('trace');
+        const tr = await traceAt(sm);
+        if (tr) { c.trace = tr; break; }
       }
       const traced = picks.filter(c => c.trace).sort((a, b) => b.trace.z - a.trace.z);
       if (traced.length) {
@@ -860,7 +867,7 @@
   // 入力のまま）。比べる候補どうしで region を共通にする（なめらかさ詰めでは開始点の範囲を広げた矩形、候補の選び直しでは
   // 全候補の範囲を合わせた矩形）。設計書の「同じ中身どうしの比」は実測で強さを弱い側へ寄せたため採らなかった（台帳 Task 4）。
   // adopt: 'trace' = なめらかさ詰めの結果は、続く痕跡の仕上げで有意になった時だけ採用する（ゲート計測で縮小画像では悪化したため、台帳 Task 4）
-  E.SMOOTH = { enabled: true, adopt: 'trace', iters: 20, side: 768, maxEvals: 40, lambda: 1, huber: 4 }; // λ・δ はゲート計測時の値に固定
+  E.SMOOTH = { enabled: true, adopt: 'trace', cands: 1, iters: 20, side: 768, maxEvals: 40, lambda: 1, huber: 4 }; // λ・δ はゲート計測時の値に固定
   E.smoothJ = function (x, region) {
     const { w, h, c, data: d } = x, delta = E.SMOOTH.huber;
     let s = 0;
@@ -974,14 +981,14 @@
     return { w, h, ox, oy, cw, ch, e, en, scale };
   };
   // 痕跡スコア F(θ): 渦の影響範囲（|a|·ρ ≥ 0.5px、extent まで）での e と予測 H²·H² の相関
-  E.traceScore = function (ctx, np, kernel = 'bilinear', dmax = Infinity) {
+  E.traceScore = function (ctx, np, kernel = 'bilinear', dmax = Infinity, rmin = 0) {
     const { w, h, ox, oy, cw, ch } = ctx, e = TRACE.useNorm ? ctx.en : ctx.e, band = TRACE.pred === 'band', lut = band ? bandLut(kernel) : hk2Lut(kernel), N = band ? NF2 : TRACE.lut;
     const p = E.toPixel(np, w, h), f = E.profile(p), k = p.k || 1, ext = E.extent(p), cx = p.cx, cy = p.cy;
     const x0 = Math.max(ox + 1, Math.floor(cx - ext)), x1 = Math.min(ox + cw - 1, Math.ceil(cx + ext) + 1), y0 = Math.max(oy + 1, Math.floor(cy - ext / k)), y1 = Math.min(oy + ch - 1, Math.ceil(cy + ext / k) + 1);
     let n = 0, se = 0, sp = 0, see = 0, spp = 0, sep = 0;
     for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
       const dx = x - cx, dy = (y - cy) * k, rho = Math.hypot(dx, dy);
-      if (rho > ext) continue;
+      if (rho > ext || rho < rmin) continue;
       const a = f(rho);
       const disp = Math.abs(a) * rho;
       if (disp < 0.5 || disp > dmax) continue;

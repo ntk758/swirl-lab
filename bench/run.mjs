@@ -80,11 +80,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const name = args.out || engine, jl = path.join(path.dirname(FIX), `out-${name}.jsonl`);
   const done = new Map(existsSync(jl) ? readFileSync(jl, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).map(r => [r.id, r]) : []);
   const res = [];
+  // --shard k/n: 2 つ目以降のプロセスと行を分け合う（結果は同じ jsonl に追記。集計は shard なしでもう一度走らせて作る）
+  const [sk, sn] = args.shard ? String(args.shard).split('/').map(Number) : [0, 1];
   for (const [i, row] of sel.entries()) {
     if (done.has(row.id)) { res.push(done.get(row.id)); continue; }
+    if (i % sn !== sk) continue;
     const r = await evalRow(row, engine, { hq: !!args.hq }); res.push(r); appendFileSync(jl, JSON.stringify(r) + '\n');
     process.stderr.write(`${i + 1}/${sel.length} ${r.id} truth ${r.truthSimple.toFixed(2)} est ${r.estSimple.toFixed(2)}${r.truthHQ != null ? ` hq ${r.truthHQ.toFixed(2)}` : ''} ${r.sec.toFixed(1)}s\n`);
   }
+  if (args.shard) process.exit(0);
   writeFileSync(path.join(path.dirname(FIX), `out-${name}.json`), JSON.stringify(res));
   const title = `${name} (${new Date().toISOString().slice(0, 10)}, n=${res.length}${args.subset ? ', subset' : ''})`;
   const file = path.join(path.dirname(FIX), 'RESULTS.md');

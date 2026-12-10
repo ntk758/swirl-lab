@@ -93,6 +93,48 @@ await t('narrow layout', async () => {
   assert.ok(sw <= 360, 'scrollWidth ' + sw);
   await page.close();
 });
+async function selfSwirl(page, jpeg = 0) {
+  await setVal(page, 'applyModel', 'quad', 'change');
+  await setVal(page, 'apply', 360);
+  await setVal(page, 'posX', 40); await setVal(page, 'posY', 55);
+  if (jpeg) await setVal(page, 'applyJpeg', jpeg, 'change');
+  await page.waitForTimeout(800);
+}
+await t('situation shown', async () => {
+  // 渦をかけた写真（PNG、縮小なし）を読み込む。単体テスト 'png strong swirl reaches truth' と同じ画像で、画面の流れでも痕跡まで届くか
+  const page = await open();
+  await page.click('#modeGiven');
+  await page.setInputFiles('#file', new URL('../bench/fixtures/astronaut_quad_720_p.png', import.meta.url).pathname);
+  await page.waitForTimeout(1500);
+  await page.click('#autoBtn');
+  await page.waitForSelector('#estModel', { timeout: 300000 });
+  const s = await page.textContent('#situation');
+  assert.match(s, /補間の痕跡と一致/, s);
+  console.log('    situation:', s.trim());
+  await page.close();
+});
+await t('situation with JPEG 50 does not fail', async () => {
+  const page = await open();
+  await selfSwirl(page, 50);
+  await page.click('#autoBtn');
+  await page.waitForSelector('#estModel', { timeout: 300000 });
+  assert.match(await page.textContent('#situation'), /補間の痕跡と一致|補間の痕跡は見つかりませんでした/);
+  assert.doesNotMatch(await page.textContent('#autoResult'), /失敗/);
+  await page.close();
+});
+await t('stop returns best so far', async () => {
+  const page = await open();
+  await selfSwirl(page);
+  await page.click('#autoBtn');
+  await page.waitForTimeout(1000);
+  assert.equal(await page.isVisible('#stopBtn'), true, 'stop button not visible during estimation');
+  const t0 = Date.now();
+  await page.click('#stopBtn');
+  await page.waitForSelector('#estModel', { timeout: 20000 });
+  console.log(`    stopped → result in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  assert.equal(await page.isVisible('#stopBtn'), false);
+  await page.close();
+});
 await browser.close();
 const bad = results.filter(r => r !== 'ok').length;
 console.log(`# pass ${results.length - bad}\n# fail ${bad}`);

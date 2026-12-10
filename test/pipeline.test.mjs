@@ -44,3 +44,10 @@ test('tiny and gray images run', async () => {
     assert.ok(res.situation === 'trace' || res.situation === 'notrace');
   }
 });
+
+test('stop requested at once returns the first fitted candidates', async () => {
+  const row = sit('coffee_quad_360_p', 'png'), y = await loadImg(row.file), stages = [];
+  const res = await E.estimate(y, { autoCenter: true, shouldStop: () => true }, E.localRunner, s => stages.push(s));
+  assert.ok(res.cands.length >= 1 && res.cands[0].p, 'no candidate');
+  assert.ok(!stages.includes('free') && !stages.includes('refine'), stages.join(','));
+});

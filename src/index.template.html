@@ -168,7 +168,7 @@ progress { flex: 1; min-width: 120px; height: 8px; accent-color: var(--accent); 
 
     <div class="sec">
       <h2>自動で戻す</h2>
-      <div class="row"><button class="btn primary" id="autoBtn" type="button">自動で戻す</button><progress id="autoProg" hidden max="1"></progress></div>
+      <div class="row"><button class="btn primary" id="autoBtn" type="button">自動で戻す</button><progress id="autoProg" hidden max="1"></progress><button class="btn" id="stopBtn" type="button" hidden>ここで止める（今の最良を使う）</button></div>
       <label class="check"><input id="autoCenter" type="checkbox" checked> 渦の中心も画像全体から探す</label>
       <span class="hint">正解の値は使わず、画像だけから式・向き・強さ・中心・半径を探します。2つの独立した方法で中心の候補を集め、「輪郭が減るか」「渦の名残が消えるか」「輪のつながりが戻るか」の3つの観点で順位を付けます。候補を並べるので、一番自然に戻っているものを選んでください。</span>
       <div id="cands" class="cands" role="group" aria-label="推定の候補" hidden></div>
