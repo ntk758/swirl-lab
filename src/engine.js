@@ -797,6 +797,61 @@
     return { x, coverage: cov, reg };
   };
 
+  // ===================== smoothness criterion（復元のなめらかさ） =====================
+  // J = 固定した矩形 region 内の Σ hTV(x̂)（Huber-TV の画素ごとの値の合計、全チャネル）。x̂ は高精度復元（region 外の画素は
+  // 入力のまま）。比べる候補どうしで region を共通にする（なめらかさ詰めでは開始点の範囲を広げた矩形、候補の選び直しでは
+  // 全候補の範囲を合わせた矩形）。設計書の「同じ中身どうしの比」は実測で強さを弱い側へ寄せたため採らなかった（台帳 Task 4）。
+  // adopt: 'trace' = なめらかさ詰めの結果は、続く痕跡の仕上げで有意になった時だけ採用する（ゲート計測で縮小画像では悪化したため、台帳 Task 4）
+  E.SMOOTH = { enabled: true, adopt: 'trace', iters: 20, side: 768, maxEvals: 40 };
+  E.smoothJ = function (x, region) {
+    const { w, h, c, data: d } = x, delta = E.RECON.huber;
+    let s = 0;
+    for (let yy = region.y0; yy < region.y1; yy++) for (let xx = region.x0; xx < region.x1; xx++) {
+      const i = yy * w + xx;
+      for (let ch = 0; ch < c; ch++) { const v = d[i * c + ch], t = Math.hypot(xx + 1 < w ? d[(i + 1) * c + ch] - v : 0, yy + 1 < h ? d[(i + w) * c + ch] - v : 0); s += t < delta ? t * t / (2 * delta) : t - delta / 2; }
+    }
+    return s;
+  };
+  // 比べる範囲: 渦の影響範囲を強さ 15%・半径 10% 広げた場合の矩形（複数の候補なら合併）
+  E.smoothRegion = function (nps, w, h) {
+    const rs = nps.map(np => E.reconRegion(E.toPixel(E.scaleCurve(np, 1.15, 1.1), w, h), w, h));
+    return { x0: Math.min(...rs.map(r => r.x0)), y0: Math.min(...rs.map(r => r.y0)), x1: Math.max(...rs.map(r => r.x1)), y1: Math.max(...rs.map(r => r.y1)) };
+  };
+  async function asyncPatternSearch(x, fx, steps, mins, f, maxEval, shouldStop) {
+    let n = 0; steps = steps.slice();
+    while (n < maxEval && steps.some((s, i) => s > mins[i])) {
+      if (shouldStop && shouldStop()) break;
+      let improved = false;
+      for (let i = 0; i < x.length && n < maxEval; i++) {
+        if (steps[i] <= mins[i]) continue;
+        for (const d of [1, -1]) { const t = x.slice(); t[i] += d * steps[i]; const v = await f(t); n++; if (v < fx) { x = t; fx = v; improved = true; break; } }
+      }
+      if (!improved) steps = steps.map(s => s / 2);
+    }
+    return [x, fx];
+  }
+  // なめらかさ詰め: 強さ×{0.9..1.1}×半径×{0.94,1,1.06} の 15 点から始め、(log強さ, log半径, 中心x, 中心y) のパターン探索
+  // （刻み 2%・1.5%・0.5px → 0.5%・0.4%・0.25px、上限 maxEvals 回）。recon(y,p,{iters}) → {x, reg} は差し替え可能（GPU）。
+  E.smoothRefine = async function (y, np, { recon, iters = E.SMOOTH.iters, maxEvals = E.SMOOTH.maxEvals, shouldStop } = {}) {
+    recon = recon || (async (yy, p, o) => E.reconstruct(yy, p, o));
+    const ux = 1 / (y.w - 1), uy = 1 / (y.h - 1), cache = new Map(), region = E.smoothRegion([np], y.w, y.h);
+    const at = t => E.scaleCurve(np, Math.exp(t[0]), Math.exp(t[1]), t[2] * ux, t[3] * uy);
+    const J = async t => {
+      const key = t.map(v => v.toFixed(5)).join(',');
+      if (cache.has(key)) return cache.get(key);
+      const q = at(t); if (q.rn < 0.02 || q.rn > 1.5) return Infinity;
+      const p = E.toPixel(q, y.w, y.h), r = await recon(y, p, { iters }), v = E.smoothJ(r.x, region);
+      cache.set(key, v); return v;
+    };
+    let best = [0, 0, 0, 0], bv = await J(best);
+    for (const sa of [0.9, 0.95, 1, 1.05, 1.1]) for (const sr of [0.94, 1, 1.06]) {
+      if (shouldStop && shouldStop()) break;
+      const t = [Math.log(sa), Math.log(sr), 0, 0], v = await J(t); if (v < bv) { bv = v; best = t; }
+    }
+    const [xs, fv] = await asyncPatternSearch(best, bv, [Math.log(1.02), Math.log(1.015), 0.5, 0.5], [0.005, 0.004, 0.25, 0.25], J, maxEvals, shouldStop);
+    return { ...at(xs), J: fv };
+  };
+
   // ===================== interpolation trace（加工時の補間の痕跡） =====================
   // 渦をかけた時、出力画素 p は元画像の (tx,ty)=mapPoint(θ,p,+1) を補間して作られる。補間は端数 f に応じて
   // 最も細かい模様（ナイキスト成分）を H_K(f) 倍に弱めるので、p の高周波量 e(p) は H_K(fx)²·H_K(fy)² に比例して揺れる。
