@@ -40,7 +40,7 @@ export async function evalRow(row, engine, { hq = false, jpegBytes = true } = {}
     const jopt = jp ? { info: jp, offset: { ox: 0, oy: 0 } } : undefined;
     out.truthHQ = E.psnr(o, E.reconstruct(y, t, { jpeg: jopt }).x, m);
     if (row.jpeg && jopt) out.truthHQnoJ = E.psnr(o, E.reconstruct(y, t, {}).x, m);
-    if (p) out.estHQ = E.psnr(o, E.reconstruct(y, p, { jpeg: jopt }).x, m);
+    if (p) out.estHQ = E.psnr(o, E.reconstruct(y, p, { jpeg: jopt, ...(E.reconOpts && engine !== 'legacy' && estimateWith.last ? E.reconOpts(estimateWith.last.situation) : {}) }).x, m);
   }
   return out;
 }

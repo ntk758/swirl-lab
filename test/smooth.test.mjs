@@ -4,7 +4,7 @@ import { E } from './helpers.mjs';
 import { loadImg, situationRows, truthParams } from '../bench/io.mjs';
 
 const sit = (stem, s) => situationRows().find(r => r.stem === stem && r.situation === s);
-const jAt = (y, np, region, iters = 20) => { const p = E.toPixel(np, y.w, y.h), r = E.reconstruct(y, p, { iters }); return E.smoothJ(r.x, region || E.smoothRegion([np], y.w, y.h)); };
+const jAt = (y, np, region, iters = 20) => { const p = E.toPixel(np, y.w, y.h), r = E.reconstruct(y, p, { iters, lambda: E.SMOOTH.lambda, huber: E.SMOOTH.huber }); return E.smoothJ(r.x, region || E.smoothRegion([np], y.w, y.h)); };
 
 // 縮小画像では J の最適は正解からずれる（台帳 Task 4 のゲート計測）ので、なめらかさ詰めは痕跡の仕上げの足場としてだけ使う。
 // ここでは縮小していない画像で、J が正解の付近で下がることを確かめる。

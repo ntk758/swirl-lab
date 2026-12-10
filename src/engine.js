@@ -669,7 +669,7 @@
       const picks = [];
       for (const c of cands) { if (picks.every(q => Math.hypot(q.np.xn - c.np.xn, q.np.yn - c.np.yn) >= 0.03)) picks.push(c); if (picks.length >= E.CAND.precise) break; }
       const yw = E.resizeImg(img, E.SMOOTH.side), reconFn = recon || (async (yy, p, o) => E.reconstruct(yy, p, o));
-      const jOf = async (np, region) => { const p = E.toPixel(np, yw.w, yw.h), r = await reconFn(yw, p, { iters: E.SMOOTH.iters }); return E.smoothJ(r.x, region); };
+      const jOf = async (np, region) => { const p = E.toPixel(np, yw.w, yw.h), r = await reconFn(yw, p, { iters: E.SMOOTH.iters, lambda: E.SMOOTH.lambda, huber: E.SMOOTH.huber }); return E.smoothJ(r.x, region); };
       const traceAt = async np => {
         const lum = E.lumaCrop(img, np);
         const res = await run([1, 2, 3, 4].map(n => ({ kind: 'tracePolish', lum, np: E.scaleCurve(np, 1 / n) })));
@@ -817,7 +817,12 @@
     }
     return out;
   }
-  E.RECON = { iters: 60, lambda: 1, huber: 4, jStart: 20, jEvery: 10 };
+  // 掃引（bench/sweep_recon.mjs、調整用写真16行・正解パラメータ）: 縮小なしは λ=0.5/δ=8/120回 が既定(1/4/60)比 +1.00dB だが
+  // 縮小ありでは −0.41dB。λ=2 は逆（縮小あり +0.36、なし −0.5〜−1.0）。痕跡が有意＝縮小されていない画像と分かった時だけ
+  // λ=0.5 を使い、それ以外は両方で損しない 1/8/120（なし +0.27、あり +0.04）。双3次で戻すのは、双線形で作った画像で −1.1dB。
+  E.RECON = { iters: 120, lambda: 1, huber: 8, jStart: 20, jEvery: 10 };
+  E.RECON_BY_SITUATION = { trace: { lambda: 0.5, huber: 8, iters: 120 } };
+  E.reconOpts = situation => ({ ...(E.RECON_BY_SITUATION[situation] || {}) });
   // 反復の準備（CPU/GPU 共通）: データとして使える画素 m、被覆率 cov、初期値 x（単純な逆変換＋穴埋め）、刻み tau
   E.reconInit = function (y, p, opts = {}) {
     const { kernel = 'bilinear', lambda = E.RECON.lambda, huber = E.RECON.huber } = opts;
@@ -855,9 +860,9 @@
   // 入力のまま）。比べる候補どうしで region を共通にする（なめらかさ詰めでは開始点の範囲を広げた矩形、候補の選び直しでは
   // 全候補の範囲を合わせた矩形）。設計書の「同じ中身どうしの比」は実測で強さを弱い側へ寄せたため採らなかった（台帳 Task 4）。
   // adopt: 'trace' = なめらかさ詰めの結果は、続く痕跡の仕上げで有意になった時だけ採用する（ゲート計測で縮小画像では悪化したため、台帳 Task 4）
-  E.SMOOTH = { enabled: true, adopt: 'trace', iters: 20, side: 768, maxEvals: 40 };
+  E.SMOOTH = { enabled: true, adopt: 'trace', iters: 20, side: 768, maxEvals: 40, lambda: 1, huber: 4 }; // λ・δ はゲート計測時の値に固定
   E.smoothJ = function (x, region) {
-    const { w, h, c, data: d } = x, delta = E.RECON.huber;
+    const { w, h, c, data: d } = x, delta = E.SMOOTH.huber;
     let s = 0;
     for (let yy = region.y0; yy < region.y1; yy++) for (let xx = region.x0; xx < region.x1; xx++) {
       const i = yy * w + xx;
@@ -893,7 +898,7 @@
       const key = t.map(v => v.toFixed(5)).join(',');
       if (cache.has(key)) return cache.get(key);
       const q = at(t); if (q.rn < 0.02 || q.rn > 1.5) return Infinity;
-      const p = E.toPixel(q, y.w, y.h), r = await recon(y, p, { iters }), v = E.smoothJ(r.x, region);
+      const p = E.toPixel(q, y.w, y.h), r = await recon(y, p, { iters, lambda: E.SMOOTH.lambda, huber: E.SMOOTH.huber }), v = E.smoothJ(r.x, region);
       cache.set(key, v); return v;
     };
     let best = [0, 0, 0, 0], bv = await J(best);
