@@ -45,3 +45,18 @@ test('situation set has 416 rows and traceExpected follows the scoring rule', ()
   assert.equal(rs.length, 416);
   for (const r of rs) assert.equal(r.traceExpected, ['png', 'q90', 'q75', 'bicubic', 'bspline'].includes(r.situation), r.id);
 });
+
+// JPEG の品質の階段（bench/make_jpeg_ladder.py）
+import { ladderRows, fileBytes } from '../bench/io.mjs';
+test('ladder fixtures are JPEGs of the pre-JPEG swirl', async () => {
+  for (const stem of ['astronaut_exp_10_p', 'coffee_quad_720_p', 'camera_exp_25_p']) {
+    const ps = [];
+    for (const q of [95, 50, 20]) {
+      const row = ladderRows().find(r => r.stem === stem && r.q === q && r.sampling === '4:2:0'), y = await loadImg(row.file), pre = await loadImg(row.pre);
+      ps.push(E.psnr(pre, y));
+      const info = E.parseJpeg(new Uint8Array(fileBytes(row.file)));
+      assert.ok(Math.abs(info.quality - q) <= 5, `${row.id} quality ${info.quality}`);
+    }
+    assert.ok(ps[0] > ps[1] && ps[1] > ps[2], `${stem} ${ps.map(v => v.toFixed(2))}`);
+  }
+});

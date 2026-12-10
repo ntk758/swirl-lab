@@ -24,3 +24,5 @@ export function truthParams(row, w, h) {
 let sitManifest = null;
 export function situationRows() { return sitManifest ??= JSON.parse(readFileSync(path.join(FIX, 'situations.json'), 'utf8')); }
 export function situationRow(id) { const r = situationRows().find(r => r.id === id); if (!r) throw new Error('no situation ' + id); return r; }
+let ladManifest = null;
+export function ladderRows() { return ladManifest ??= JSON.parse(readFileSync(path.join(FIX, 'jq', 'ladder.json'), 'utf8')); }
