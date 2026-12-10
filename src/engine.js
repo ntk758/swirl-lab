@@ -802,8 +802,8 @@
   // 最も細かい模様（ナイキスト成分）を H_K(f) 倍に弱めるので、p の高周波量 e(p) は H_K(fx)²·H_K(fy)² に比例して揺れる。
   // 画素ごとには弱い手がかりだが、渦の範囲全体の相関を取ると、θ が正解の時だけ有意に正になる。
   // useNorm/pred/zThr は調整用写真（astronaut・coffee、208 行）の正解パラメータでの z で決めた（台帳 Task 2 参照）。
-  // zThr は探索で最大化した後の値に対する閾値なので、Task 3 で縮小画像の仕上げ後の z を測って確定する。
-  const TRACE = { zThr: 5, useNorm: true, pred: 'band', lut: 1024 };
+  // zThr は探索で最大化した後の z に対する閾値: 縮小画像・渦のない写真に n=1..4 の仕上げをかけた最大の z が 6.5 以上になったのは 66 件中 1 件。
+  const TRACE = { zThr: 6.5, useNorm: true, pred: 'band', lut: 1024 };
   E.TRACE = TRACE;
   function beta3(x) { x = Math.abs(x); if (x < 1) return 2 / 3 - x * x + x * x * x / 2; if (x < 2) { const t = 2 - x; return t * t * t / 6; } return 0; }
   // ナイキスト成分の保持率 Σ_k w_k(f)(−1)^k（Bスプラインは補間型に換算するため Σ_k β3(k)(−1)^k = 1/3 で割る）
@@ -854,7 +854,7 @@
     return { w, h, e, en, scale };
   };
   // 痕跡スコア F(θ): 渦の影響範囲（|a|·ρ ≥ 0.5px、extent まで）での e と予測 H²·H² の相関
-  E.traceScore = function (ctx, np, kernel = 'bilinear') {
+  E.traceScore = function (ctx, np, kernel = 'bilinear', dmax = Infinity) {
     const { w, h } = ctx, e = TRACE.useNorm ? ctx.en : ctx.e, band = TRACE.pred === 'band', lut = band ? bandLut(kernel) : hk2Lut(kernel), N = band ? NF2 : TRACE.lut;
     const p = E.toPixel(np, w, h), f = E.profile(p), k = p.k || 1, ext = E.extent(p), cx = p.cx, cy = p.cy;
     const x0 = Math.max(1, Math.floor(cx - ext)), x1 = Math.min(w - 1, Math.ceil(cx + ext) + 1), y0 = Math.max(1, Math.floor(cy - ext / k)), y1 = Math.min(h - 1, Math.ceil(cy + ext / k) + 1);
@@ -863,7 +863,8 @@
       const dx = x - cx, dy = (y - cy) * k, rho = Math.hypot(dx, dy);
       if (rho > ext) continue;
       const a = f(rho);
-      if (Math.abs(a) * rho < 0.5) continue;
+      const disp = Math.abs(a) * rho;
+      if (disp < 0.5 || disp > dmax) continue;
       const cs = Math.cos(a), sn = Math.sin(a), sx = cx + cs * dx - sn * dy, sy = cy + (sn * dx + cs * dy) / k;
       if (sx < 0 || sy < 0 || sx > w - 1 || sy > h - 1) continue;
       const fx = (sx - Math.floor(sx)) * N, fy = (sy - Math.floor(sy)) * N, ix = Math.min(N - 1, fx | 0), iy = Math.min(N - 1, fy | 0), ux = fx - ix, uy = fy - iy;
@@ -887,6 +888,48 @@
     }
     const md = median(nul), mad = median(nul.map(v => Math.abs(v - md)));
     return { F, z: (F - md) / (1.4826 * mad + 1e-6) };
+  };
+  // 回転カーブ全体を s 倍（自由カーブは節点ごと）、半径を r 倍、中心を (dx,dy) 画素ずらした NParams
+  E.scaleCurve = function (np, s, r = 1, dxn = 0, dyn = 0) {
+    const o = { ...np, A: np.A * s, rn: np.rn * r, xn: np.xn + dxn, yn: np.yn + dyn };
+    if (np.knots) o.knots = Float64Array.from(np.knots, v => v * s);
+    return o;
+  };
+  // 回転による最大変位 max |a(ρ)|·ρ（px）
+  E.maxDisp = function (np, w, h) { const p = E.toPixel(np, w, h), ext = E.extent(p); let m = 0; for (let i = 1; i <= 200; i++) { const r = ext * i / 200; m = Math.max(m, Math.abs(E.angleAt(p, r)) * r); } return m; };
+  // 針の仕上げ: 強さ ±3%・半径 ±3%・中心 ±0.75px の範囲で F を最大化（上限 150 回）。z は終点だけで計算する。
+  // 針の幅は参照元の位置で 0.25px 程度（強い渦では強さ 0.1% 程度）と細い。照合に使う画素を変位 D 以下に絞った段から
+  // 始めて広げ（16 → 64 → 全部）、強さ・半径の刻みは「その段の最大変位で 0.5px」から 1/8 まで細かくする。
+  // 実測の捕捉範囲（台帳 Task 3）: 強さは最大変位で 1〜4px 分、中心は 0.25〜0.75px。参照元の変位で見て、
+  // それより遠い開始点からは届かない。
+  E.tracePolish = function (ctx, np, kernel = 'bilinear', { maxEval = 150, Ds = [16, 64, Infinity] } = {}) {
+    const ux = 1 / (ctx.w - 1), uy = 1 / (ctx.h - 1), lim = Math.log(1.03), md = E.maxDisp(np, ctx.w, ctx.h);
+    let t = [0, 0, 0, 0];
+    const at = v => E.scaleCurve(np, Math.exp(v[0]), Math.exp(v[1]), v[2] * ux, v[3] * uy);
+    for (const [si, D] of Ds.entries()) {
+      const Dm = Math.max(1, Math.min(D, md)), sa = Math.min(0.01, 0.5 / Dm), st = [sa, sa, 0.25, 0.25];
+      const f = v => Math.abs(v[0]) > lim || Math.abs(v[1]) > lim || Math.abs(v[2]) > 0.75 || Math.abs(v[3]) > 0.75 ? Infinity : -E.traceScore(ctx, at(v), kernel, D);
+      [t] = patternSearch(t, f(t), st, st.map(v => v / 8), f, Math.floor(maxEval / Ds.length) + (si === Ds.length - 1 ? maxEval % Ds.length : 0));
+    }
+    const out = at(t), { F, z } = E.traceZ(ctx, out, kernel);
+    return { np: out, F, z };
+  };
+  // 痕跡による仕上げと重ねがけの判定。開始点を np/n（n=1..4）にして仕上げ、z ≥ zThr になった n のうち、
+  // jOf（n 倍のカーブでの復元のなめらかさ J）が最小のものを採用する。jOf が無ければ z 最大。
+  // jOf があるときは J(n·仕上げ) ≤ 1.02·J(np) を満たさない n は捨てる（設定の違う重ねがけで最後の1回分だけ合った場合など）。
+  E.traceRefine = async function (ctx, np, jOf, { kernel = 'bilinear', shouldStop } = {}) {
+    const hits = [];
+    for (let n = 1; n <= 4; n++) {
+      if (shouldStop && shouldStop()) break;
+      const r = E.tracePolish(ctx, E.scaleCurve(np, 1 / n), kernel);
+      if (r.z >= TRACE.zThr) hits.push({ n, np: E.scaleCurve(r.np, n), F: r.F, z: r.z, kernel });
+    }
+    if (!hits.length) return null;
+    if (!jOf) return hits.sort((a, b) => b.z - a.z)[0];
+    const j0 = await jOf(np);
+    let best = null;
+    for (const h of hits) { h.J = await jOf(h.np); if (h.J <= 1.02 * j0 && (!best || h.J < best.J)) best = h; }
+    return best;
   };
 
   // ===================== JPEG =====================
