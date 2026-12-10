@@ -230,10 +230,9 @@
     $('autoBtn').disabled = true; prog.hidden = false; prog.value = 0; $('cands').hidden = true;
     stopFlag = false; stopBtn.hidden = false; stopBtn.disabled = false;
     const steps = { centers: [0.05, '渦の中心を2つの方法で探しています…'], fit: [0.35, '式と向き・強さ・半径を合わせています…'], free: [0.6, '自由カーブを当てはめています…'], refine: [0.75, '候補を細かく詰めて、3つの観点で比べています…'], final: [0.85, '一番の候補を高い解像度で仕上げています…'], trace: [0.92, '加工時の補間の痕跡を照合しています…'], smooth: [0.95, '復元のなめらかさで詰めています（痕跡の照合の足場）…'] };
-    // なめらかさ詰めの復元: GPU があれば GPU、無ければ Worker の CPU
+    // なめらかさ詰め・重ねがけ判定の復元は Worker の CPU で行う。GPU 版は準備（逆向きの対応表など）を画面の処理の中で行うため、
+    // 数十回続けると画面が固まる（最終レビュー I3）。
     const recon = async (yy, p, o) => {
-      if (gpu === undefined) gpu = createGpu();
-      if (gpu && !gpu.lost) { try { return await gpu.reconstruct(yy, p, o); } catch (e) { if (e.code === 'CONTEXT_LOST') gpu = null; else if (e.code !== 'TOO_LARGE') console.warn(e); } }
       const yc = { ...yy, data: Float32Array.from(yy.data) };
       return call(getPool()[0], { op: 'recon', y: yc, p, opts: o }, null, [yc.data.buffer]);
     };
@@ -248,7 +247,8 @@
       renderCands(res);
       choose(0, res.noSwirl);
     } catch (e) { if (!e.cancelled) { $('autoResult').textContent = '推定に失敗しました: ' + e.message; console.error(e); } }
-    finally { if (token === runToken) { $('autoBtn').disabled = false; prog.hidden = true; stopBtn.hidden = true; } }
+    // 別の操作（高精度復元・読み込み・切り替え）で打ち切られた時も、自動推定のボタン類は必ず元に戻す（最終レビュー I4）
+    finally { $('autoBtn').disabled = false; prog.hidden = true; stopBtn.hidden = true; }
   }
   let lastRes = null;
   $('stopBtn').addEventListener('click', () => { stopFlag = true; $('stopBtn').disabled = true; $('autoResult').textContent = '止めています（今の最良の候補を使います）…'; });
@@ -260,9 +260,9 @@
       return `加工時の補間の痕跡と一致しました（確からしさ z=${res.trace.z.toFixed(1)}）。中心と強さを痕跡で仕上げました。` + (n > 1 ? `同じ設定で${n}回重ねがけされた痕跡です。回転カーブを${n}倍して戻しています。` : '');
     }
     if (res.trace) return '補間の痕跡と一致したのは候補1です。この候補は痕跡では確かめていません。';
-    if (!res.traceUsable) return '大きな画像を縮小して処理したため、加工時の補間の痕跡は使っていません。数%のずれが残ることがあります。';
+    if (res.traceSkipped) return '大きな画像のため、加工時の補間の痕跡は使っていません。輪郭の減り方で推定した値です。数%のずれが残ることがあります。';
     if (res.stopped) return '途中で止めたため、補間の痕跡の照合は終わっていません。';
-    return '補間の痕跡は見つかりませんでした（縮小・再圧縮された可能性）。輪郭の減り方で推定した値です。数%のずれが残ることがあります。';
+    return '補間の痕跡は確認できませんでした（縮小・再圧縮で痕跡が消えたか、推定が痕跡を照合できる所まで近づかなかったため）。輪郭の減り方で推定した値です。数%のずれが残ることがあります。';
   }
   function renderCands(res) {
     const box = $('cands'); box.innerHTML = '';

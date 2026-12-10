@@ -51,3 +51,41 @@ test('stop requested at once returns the first fitted candidates', async () => {
   assert.ok(res.cands.length >= 1 && res.cands[0].p, 'no candidate');
   assert.ok(!stages.includes('free') && !stages.includes('refine'), stages.join(','));
 });
+
+// ---- 最終レビューの指摘への修正 ----
+test('single bicubic swirl is not labeled stacked', async () => {
+  // ベンチで n=2（重ねがけ）と誤判定された行（z=8.0、カーブ 6% ずれ）
+  const row = sit('astronaut_quad_720_n', 'bicubic'), y = await loadImg(row.file);
+  const res = await E.estimate(y, { autoCenter: true });
+  assert.ok(!(res.trace && res.trace.n > 1), JSON.stringify(res.trace));
+});
+
+test('stop during smooth refine costs at most one more reconstruction', async () => {
+  // 最終レビュー I3: なめらかさ詰めは探索の一巡（最大 8 回の復元）ごとにしか止める指示を見ていなかった
+  const row = sit('coffee_quad_360_p', 'png'), y = await loadImg(row.file);
+  for (const k of [17, 18, 19]) { // 1 + 15 点の格子の後、パターン探索の一巡の途中で止める
+    let calls = 0, stopAt = -1;
+    const recon = async (yy, p, o) => { calls++; if (calls === k) stopAt = calls; return E.reconstruct(yy, p, o); };
+    await E.smoothRefine(y, E.toNorm(truthParams(row, y.w, y.h), y.w, y.h), { recon, shouldStop: () => stopAt > 0 });
+    assert.ok(stopAt > 0, `only ${calls} reconstructions`);
+    assert.ok(calls - stopAt <= 1, `stop at ${k}: ${calls - stopAt} reconstructions after stop`);
+  }
+});
+
+test('large unscaled crop skips trace', async () => {
+  // 長辺 2400px の写真（アプリは縮小しない）に大きな渦: 痕跡の照合範囲が 1.5M 画素を超えるので照合しない
+  const W = 2400, H = 1800, img = E.newImg(W, H, 3);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 3, v = 128 + 60 * Math.sin(x / 7.3) * Math.cos(y / 9.1) + 40 * Math.sin((x + 2 * y) / 23); img.data[i] = v; img.data[i + 1] = 255 - v; img.data[i + 2] = (x * 7 + y * 3) & 255; }
+  const y = E.warp(img, E.toPixel({ model: 'quad', A: 4, xn: 0.5, yn: 0.5, rn: 0.42, k: 1 }, W, H), 1).img, stages = [];
+  let stop = false;
+  const res = await E.estimate(y, { autoCenter: false, hint: { xn: 0.5, yn: 0.5 }, shouldStop: () => stop }, E.localRunner, s => { stages.push(s); if (s === 'trace') stop = true; });
+  assert.ok(!stages.includes('trace'), stages.join(','));
+  assert.equal(res.traceSkipped, 'large');
+});
+
+test('unswirled photos are not labeled trace', async () => {
+  for (const f of ['astronaut.png', 'coffee.png', 'chelsea.png', 'camera.png']) {
+    const y = await loadImg(f), res = await E.estimate(y, { autoCenter: true });
+    assert.equal(res.situation, 'notrace', `${f}: ${JSON.stringify(res.trace)}`);
+  }
+});

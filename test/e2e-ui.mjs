@@ -118,7 +118,8 @@ await t('situation with JPEG 50 does not fail', async () => {
   await selfSwirl(page, 50);
   await page.click('#autoBtn');
   await page.waitForSelector('#estModel', { timeout: 300000 });
-  assert.match(await page.textContent('#situation'), /補間の痕跡と一致|補間の痕跡は見つかりませんでした/);
+  // 痕跡が無い時の説明は、縮小・再圧縮が起こり得ない自前の渦でも事実と食い違わない言い方にする（最終レビュー M2）
+  assert.match(await page.textContent('#situation'), /補間の痕跡と一致|補間の痕跡は確認できませんでした（縮小・再圧縮で痕跡が消えたか、推定が痕跡を照合できる所まで近づかなかったため）/);
   assert.doesNotMatch(await page.textContent('#autoResult'), /失敗/);
   await page.close();
 });
@@ -133,6 +134,19 @@ await t('stop returns best so far', async () => {
   await page.waitForSelector('#estModel', { timeout: 20000 });
   console.log(`    stopped → result in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   assert.equal(await page.isVisible('#stopBtn'), false);
+  await page.close();
+});
+await t('auto controls recover when HQ supersedes the run', async () => {
+  // 最終レビュー I4: 自動推定の途中で高精度復元を押すと、自動で戻すが押せないまま・止めるボタンが出たままになっていた
+  const page = await open();
+  await selfSwirl(page);
+  await page.click('#autoBtn');
+  await page.waitForTimeout(1500);
+  await page.click('#hqBtn');
+  await page.waitForFunction(() => !document.getElementById('hqEngine').hidden, null, { timeout: 120000 });
+  await page.waitForFunction(() => !document.getElementById('autoBtn').disabled, null, { timeout: 30000 });
+  assert.equal(await page.isVisible('#stopBtn'), false, 'stop button still visible');
+  assert.equal(await page.isVisible('#autoProg'), false, 'progress still visible');
   await page.close();
 });
 await browser.close();

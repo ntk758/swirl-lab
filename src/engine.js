@@ -666,7 +666,7 @@
     const best = ranked[0];
     // 渦だと言える根拠が弱い（輪郭がほとんど減らない）か、独立した手がかりと矛盾する（輪のつながりが悪化）なら「自信なし」
     const noSwirl = !best || best.cues.c1local > WEIGHTS.noSwirl || best.cues.c3 > WEIGHTS.c3veto;
-    let cands = ranked.map(r => ({ p: E.toPixel(r.p, img.w, img.h), np: r.p, score: r.score, cues: r.cues })), trace = null;
+    let cands = ranked.map(r => ({ p: E.toPixel(r.p, img.w, img.h), np: r.p, score: r.score, cues: r.cues })), trace = null, traceSkipped = scaled ? 'scaled' : null;
     // 精密段階（縮小されていない画像だけ）: 中心が 0.03 以上離れた上位候補ごとに、
     // ① そのまま痕跡で仕上げ → ② 有意でなければなめらかさ詰めを足場にしてもう一度。痕跡が有意になった候補だけ値を置き換える。
     if (!scaled && cands.length && !stop()) {
@@ -676,8 +676,9 @@
       const jOf = async (np, region) => { const p = E.toPixel(np, yw.w, yw.h), r = await reconFn(yw, p, { iters: E.SMOOTH.iters, lambda: E.SMOOTH.lambda, huber: E.SMOOTH.huber }); return E.smoothJ(r.x, region); };
       const traceAt = async np => {
         const lum = E.lumaCrop(img, np);
+        if (lum.cw * lum.ch > TRACE.maxCropPix) { traceSkipped = 'large'; return null; }
         const res = await run([1, 2, 3, 4].map(n => ({ kind: 'tracePolish', lum, np: E.scaleCurve(np, 1 / n) })));
-        const hits = res.map((r, i) => ({ n: i + 1, np: E.scaleCurve(r.np, i + 1), F: r.F, z: r.z, kernel: 'bilinear' })).filter(h => h.z >= TRACE.zThr);
+        const hits = res.map((r, i) => ({ n: i + 1, np: E.scaleCurve(r.np, i + 1), F: r.F, z: r.z, kernel: 'bilinear' })).filter(h => h.z >= E.traceThr(h.n));
         if (!hits.length) return null;
         // 重ねがけの判定: n 倍したカーブでの J が最小のもの。J が開始点より 2% を超えて悪くなるものは採らない
         const region = E.smoothRegion([np, ...hits.map(h => h.np)], yw.w, yw.h), j0 = await jOf(np, region);
@@ -688,12 +689,14 @@
       // 安い順に: まず全候補でそのまま痕跡の仕上げ。どれも有意でなければ、上位 E.SMOOTH.cands 個だけなめらかさ詰めを足場にもう一度
       for (const c of picks) {
         if (stop()) break;
+        if (E.lumaCropSize(img, c.np) > TRACE.maxCropPix) { traceSkipped = 'large'; continue; }
         onProgress('trace');
         const tr = await traceAt(c.np);
         if (tr) c.trace = tr;
       }
       if (E.SMOOTH.enabled && !picks.some(c => c.trace)) for (const c of picks.slice(0, E.SMOOTH.cands)) {
         if (stop()) break;
+        if (E.lumaCropSize(img, c.np) > TRACE.maxCropPix) continue; // 照合できない大きさなら足場も作らない
         onProgress('smooth');
         const sm = await E.smoothRefine(yw, c.np, { recon: reconFn, shouldStop: stop });
         if (stop()) break;
@@ -710,7 +713,7 @@
       for (const c of cands) delete c.trace;
       if (trace) cands[0].trace = trace;
     }
-    return { noSwirl: trace ? false : noSwirl, situation: trace ? 'trace' : 'notrace', trace, cands };
+    return { noSwirl: trace ? false : noSwirl, situation: trace ? 'trace' : 'notrace', trace, traceSkipped: trace ? null : traceSkipped, cands };
   };
 
   // ===================== reconstruction (CPU) =====================
@@ -867,7 +870,9 @@
   // 入力のまま）。比べる候補どうしで region を共通にする（なめらかさ詰めでは開始点の範囲を広げた矩形、候補の選び直しでは
   // 全候補の範囲を合わせた矩形）。設計書の「同じ中身どうしの比」は実測で強さを弱い側へ寄せたため採らなかった（台帳 Task 4）。
   // adopt: 'trace' = なめらかさ詰めの結果は、続く痕跡の仕上げで有意になった時だけ採用する（ゲート計測で縮小画像では悪化したため、台帳 Task 4）
-  E.SMOOTH = { enabled: true, adopt: 'trace', cands: 1, iters: 20, side: 768, maxEvals: 40, lambda: 1, huber: 4 }; // λ・δ はゲート計測時の値に固定
+  // なめらかさ詰めは単独では採用しない（ゲート不合格、台帳 Task 4）。痕跡の仕上げの足場としてだけ、上位 cands 個の候補に使う。
+  // 実測: ベンチで正しく痕跡まで届いた行は、この足場を経由したもの（直接の仕上げでは届かなかった、台帳 Final）。
+  E.SMOOTH = { enabled: true, cands: 1, iters: 20, side: 768, maxEvals: 40, lambda: 1, huber: 4 }; // λ・δ はゲート計測時の値に固定
   E.smoothJ = function (x, region) {
     const { w, h, c, data: d } = x, delta = E.SMOOTH.huber;
     let s = 0;
@@ -889,7 +894,7 @@
       let improved = false;
       for (let i = 0; i < x.length && n < maxEval; i++) {
         if (steps[i] <= mins[i]) continue;
-        for (const d of [1, -1]) { const t = x.slice(); t[i] += d * steps[i]; const v = await f(t); n++; if (v < fx) { x = t; fx = v; improved = true; break; } }
+        for (const d of [1, -1]) { if (shouldStop && shouldStop()) return [x, fx]; const t = x.slice(); t[i] += d * steps[i]; const v = await f(t); n++; if (v < fx) { x = t; fx = v; improved = true; break; } }
       }
       if (!improved) steps = steps.map(s => s / 2);
     }
@@ -904,6 +909,7 @@
     const J = async t => {
       const key = t.map(v => v.toFixed(5)).join(',');
       if (cache.has(key)) return cache.get(key);
+      if (shouldStop && shouldStop()) return Infinity; // 止める指示は復元1回ごとに確かめる
       const q = at(t); if (q.rn < 0.02 || q.rn > 1.5) return Infinity;
       const p = E.toPixel(q, y.w, y.h), r = await recon(y, p, { iters, lambda: E.SMOOTH.lambda, huber: E.SMOOTH.huber }), v = E.smoothJ(r.x, region);
       cache.set(key, v); return v;
@@ -923,7 +929,11 @@
   // 画素ごとには弱い手がかりだが、渦の範囲全体の相関を取ると、θ が正解の時だけ有意に正になる。
   // useNorm/pred/zThr は調整用写真（astronaut・coffee、208 行）の正解パラメータでの z で決めた（台帳 Task 2 参照）。
   // zThr は探索で最大化した後の z に対する閾値: 縮小画像・渦のない写真に n=1..4 の仕上げをかけた最大の z が 6.5 以上になったのは 66 件中 1 件。
-  const TRACE = { zThr: 6.5, useNorm: true, pred: 'band', lut: 1024, minPix: 2000 };
+  // 最終レビュー後に 1枚あたりの誤検出を抑えるため引き上げた: n=1 は 7.6（帰無 66 試行の最大 7.52 より上）、
+  // 重ねがけ（n≥2）は仮説が増えて誤検出しやすく事前にも稀なので 10（ベンチで単発の双3次画像が n=2・z=8.0 と誤判定された）。
+  // maxCropPix: 照合範囲がこれより広い画像（縮小されない大きな写真の大きな渦）は時間とメモリのため照合しない。
+  const TRACE = { zThr: 7.6, zThrStack: 10, useNorm: true, pred: 'band', lut: 1024, minPix: 2000, maxCropPix: 1.5e6 };
+  E.traceThr = n => n > 1 ? TRACE.zThrStack : TRACE.zThr;
   E.TRACE = TRACE;
   function beta3(x) { x = Math.abs(x); if (x < 1) return 2 / 3 - x * x + x * x * x / 2; if (x < 2) { const t = 2 - x; return t * t * t / 6; } return 0; }
   // ナイキスト成分の保持率 Σ_k w_k(f)(−1)^k（Bスプラインは補間型に換算するため Σ_k β3(k)(−1)^k = 1/3 で割る）
@@ -959,6 +969,7 @@
     return (band2[kernel] = t);
   }
   // 痕跡の照合に使う範囲の輝度（0〜255）を切り出す。大きな画像でも渦の影響範囲（強さ・半径 5% 増し＋4px）だけを持つ。
+  E.lumaCropSize = function (img, np) { const r = E.reconRegion(E.toPixel(E.scaleCurve(np, 1.05, 1.05), img.w, img.h), img.w, img.h); return (Math.min(img.w, r.x1 + 4) - Math.max(0, r.x0 - 4)) * (Math.min(img.h, r.y1 + 4) - Math.max(0, r.y0 - 4)); };
   E.lumaCrop = function (img, np) {
     const { w, h, c, data } = img, r = E.reconRegion(E.toPixel(E.scaleCurve(np, 1.05, 1.05), w, h), w, h);
     const x0 = Math.max(0, r.x0 - 4), y0 = Math.max(0, r.y0 - 4), x1 = Math.min(w, r.x1 + 4), y1 = Math.min(h, r.y1 + 4), cw = x1 - x0, ch = y1 - y0, L = new Float32Array(Math.max(0, cw * ch));
@@ -1051,7 +1062,7 @@
     for (let n = 1; n <= 4; n++) {
       if (shouldStop && shouldStop()) break;
       const r = E.tracePolish(ctx, E.scaleCurve(np, 1 / n), kernel);
-      if (r.z >= TRACE.zThr) hits.push({ n, np: E.scaleCurve(r.np, n), F: r.F, z: r.z, kernel });
+      if (r.z >= E.traceThr(n)) hits.push({ n, np: E.scaleCurve(r.np, n), F: r.F, z: r.z, kernel });
     }
     if (!hits.length) return null;
     if (!jOf) return hits.sort((a, b) => b.z - a.z)[0];
