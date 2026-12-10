@@ -81,8 +81,10 @@ await t('exif rotated jpeg', async () => {
   await page.click('#modeGiven');
   await page.setInputFiles('#file', '/tmp/rot.jpg');
   await page.waitForFunction(() => { const c = document.getElementById('cvSwirl'); return c.height > c.width; }, null, { timeout: 30000 });
+  // EXIF で回転された JPEG も、保存時の向きの量子化の格子で扱える（品質を表示し、高精度復元も通る）
+  await page.waitForFunction(() => /品質/.test(document.getElementById('jpegInfo').textContent), null, { timeout: 60000 }).catch(async e => { throw new Error(e.message.split('\n')[0] + ' | jpegInfo=' + await page.textContent('#jpegInfo') + ' | load=' + await page.textContent('#loadNote')); });
   await page.click('#hqBtn');
-  await page.waitForFunction(() => /向き/.test(document.getElementById('jpegNote').textContent), null, { timeout: 60000 }).catch(async e => { throw new Error(e.message.split('\n')[0] + ' | jpegNote=' + await page.textContent('#jpegNote') + ' | hq=' + await page.textContent('#hqResult') + ' | load=' + await page.textContent('#loadNote')); });
+  await page.waitForFunction(() => !document.getElementById('hqEngine').hidden, null, { timeout: 120000 });
   await page.close();
 });
 await t('narrow layout', async () => {
@@ -147,6 +149,50 @@ await t('auto controls recover when HQ supersedes the run', async () => {
   await page.waitForFunction(() => !document.getElementById('autoBtn').disabled, null, { timeout: 30000 });
   assert.equal(await page.isVisible('#stopBtn'), false, 'stop button still visible');
   assert.equal(await page.isVisible('#autoProg'), false, 'progress still visible');
+  await page.close();
+});
+const resultSum = page => page.evaluate(() => { const c = document.getElementById('cvRestore'), d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] * 3 + d[i + 1] * 5 + d[i + 2] * 7; return s; });
+const ladderFile = name => new URL('../bench/fixtures/jq/' + name, import.meta.url).pathname;
+await t('jpeg profile shown', async () => {
+  const page = await open();
+  await page.click('#modeGiven');
+  await page.setInputFiles('#file', ladderFile('s_coffee_lin_360_p_q40.jpg'));
+  await page.waitForFunction(() => /品質/.test(document.getElementById('jpegInfo').textContent) && /高精度復元/.test(document.getElementById('jpegInfo').textContent), null, { timeout: 30000 });
+  console.log('    jpegInfo:', (await page.textContent('#jpegInfo')).trim().slice(0, 120));
+  await page.close();
+});
+await t('self mode jpeg shows profile', async () => {
+  const page = await open();
+  await setVal(page, 'applyJpeg', 50, 'change');
+  await page.waitForFunction(() => /品質/.test(document.getElementById('jpegInfo').textContent), null, { timeout: 30000 });
+  await setVal(page, 'applyJpeg', 0, 'change');
+  await page.waitForFunction(() => document.getElementById('jpegInfo').textContent.trim() === '', null, { timeout: 30000 });
+  await page.close();
+});
+await t('denoise toggle changes the view', async () => {
+  const page = await open();
+  await page.click('#modeGiven');
+  await page.setInputFiles('#file', ladderFile('s_coffee_lin_360_p_q40.jpg'));
+  await page.waitForFunction(() => globalThis.__lab.dnActive === true, null, { timeout: 60000 });
+  await page.waitForTimeout(300);
+  const a = await resultSum(page);
+  await page.click('#jpegDn');
+  await page.waitForFunction(() => globalThis.__lab.dnActive === false, null, { timeout: 10000 });
+  await page.waitForTimeout(300);
+  const b = await resultSum(page);
+  assert.notEqual(a, b, 'view did not change');
+  await page.close();
+});
+await t('denoise result is not reused across images', async () => {
+  const page = await open();
+  await page.click('#modeGiven');
+  await page.setInputFiles('#file', ladderFile('s_coffee_lin_360_p_q40.jpg'));
+  await page.waitForFunction(() => globalThis.__lab.dnActive === true, null, { timeout: 60000 });
+  await page.setInputFiles('#file', new URL('../bench/fixtures/s_coffee_lin_360_p_png.png', import.meta.url).pathname);
+  await page.waitForFunction(() => /\.png|PNG|読み込み/.test(document.getElementById('loadNote').textContent) || true, null, { timeout: 5000 });
+  await page.waitForTimeout(1500);
+  assert.equal(await page.evaluate(() => globalThis.__lab.dnActive), false);
+  assert.equal((await page.textContent('#jpegInfo')).trim(), '');
   await page.close();
 });
 await browser.close();

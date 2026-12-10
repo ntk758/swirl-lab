@@ -72,7 +72,7 @@ input[type=range] { width: 100%; accent-color: var(--accent); height: 32px; }
 .cand canvas { width: 100%; height: auto; border-radius: 4px; display: block; }
 .cand[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .check { display: inline-flex; gap: 8px; align-items: center; font-size: .92rem; cursor: pointer; min-height: 44px; }
-.check input { width: 20px; height: 20px; accent-color: var(--accent); }
+.check input { width: 20px; height: 20px; flex-shrink: 0; accent-color: var(--accent); }
 progress { flex: 1; min-width: 120px; height: 8px; accent-color: var(--accent); }
 .curve { width: 100%; height: 150px; display: block; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: .8rem; color: var(--muted); }
@@ -183,8 +183,8 @@ progress { flex: 1; min-width: 120px; height: 8px; accent-color: var(--accent); 
       <h2>高精度復元</h2>
       <div class="row"><button class="btn primary" id="hqBtn" type="button">高精度復元</button><progress id="hqProg" hidden max="1"></progress><span id="hqEngine" class="badge" hidden></span></div>
       <span class="hint">「この元画像に渦をかけ直すと手元の画像と一致する」元画像を繰り返し計算で求め、加工と逆変換の補間でぼけた細部を取り戻します。渦で画像の外に押し出されて写っていない部分は周囲からなめらかに埋め、信頼度マップで斜線を引きます（模様を描き足すことはしません）。</span>
-      <label class="check"><input id="useJpeg" type="checkbox"> JPEGの量子化の制約も使う（実験的）</label>
-      <div id="jpegNote" class="meter" aria-live="polite"></div>
+      <div class="meter" aria-live="polite"><span id="jpegInfo"></span></div>
+      <label class="check" id="jpegDnLabel" hidden><input id="jpegDn" type="checkbox" checked> JPEGのブロックノイズと色にじみを除いた入力から戻して表示する（単純な逆変換・保存に使います）</label>
       <div id="hqResult" class="meter" aria-live="polite"></div>
       <div class="row"><button class="btn" id="saveBtn" type="button" disabled>保存用に画像を開く</button></div>
       <div id="saveBox" class="save" hidden><span class="hint">画像を長押し（右クリック）して保存できます。</span><img id="saveImg" alt="復元した画像"></div>

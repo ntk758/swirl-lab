@@ -57,7 +57,7 @@
   // ---- 渦のかかった画像（自分でかける: 計算 / 渦巻き済み: 入力そのもの） ----
   function rebuildSwirl(full) {
     if (!orig) return;
-    if (mode === 'given') { swFull = orig; swPrev = origPrev; swJpeg = fileJpeg ? { info: fileJpeg, usable: E.jpegUsable(fileJpeg, orig, scaled) } : null; swKey = 'given'; schedule(); return; }
+    if (mode === 'given') { swFull = orig; swPrev = origPrev; swJpeg = fileJpeg ? { info: fileJpeg } : null; swKey = 'given'; refreshJpeg(); schedule(); return; }
     swPrev = swirlApply(origPrev); schedule();
     if (full) fullSwirlSoon();
   }
@@ -74,11 +74,40 @@
     }
     // 計算中にモード・画像・パラメータが変わったら捨てる（古い結果で入力を上書きしない）
     if (mode !== 'self' || g0 !== gen || key !== JSON.stringify(ap) + $('applyJpeg').value + orig.w) return null;
-    swFull = im; swKey = key; swJpeg = info ? { info, usable: E.jpegUsable(info, im, false) } : null;
+    swFull = im; swKey = key; swJpeg = info ? { info } : null;
     swPrev = q ? resizeImg(im, cvS.width, cvS.height) : swPrev;
-    schedule(); return im;
+    refreshJpeg(); schedule(); return im;
   }
   async function getSwFull() { if (mode === 'given') return swFull; if (!swFull) { clearTimeout(fullTimer); swBusy = buildFullSwirl(); } return swFull || await swBusy || swFull; }
+
+  // ---- JPEG: 品質の表示と、入力のノイズ除去（表示用。画像ごとに 1 回、専用の Worker で）----
+  let dn = null, dnWorker = null, dnKey = '';
+  const curKey = () => swKey + '|' + gen;
+  function jpegProf() { return swJpeg && swFull ? E.jpegProfile(swJpeg.info, { scaled: mode === 'given' && scaled, w: swFull.w, h: swFull.h }) : null; }
+  const dnAllowed = pf => !!(pf && pf.usable && pf.quality <= E.JPEG_DN.maxQuality && swFull.w * swFull.h <= E.JPEG_DN.maxPix);
+  const dnActive = () => !!(dn && dn.key === curKey() && $('jpegDn').checked);
+  function refreshJpeg() {
+    if (dn && dn.key !== curKey()) dn = null;
+    const pf = jpegProf(), info = $('jpegInfo');
+    if (!pf) { info.textContent = ''; $('jpegDnLabel').hidden = true; return; }
+    if (!pf.usable) { info.textContent = `JPEG（品質≈${pf.quality}）ですが、${pf.reason}、JPEG 向けの処理は使っていません。`; $('jpegDnLabel').hidden = true; return; }
+    const ro = E.reconOpts(imgSituation, pf), allowed = dnAllowed(pf);
+    let t = `JPEG（品質≈${pf.quality}・色の間引き ${pf.sampling}）を検出しました。高精度復元は、` + (ro.lambda && pf.quality < 90 ? `JPEG のノイズを持ち上げにくい設定（正則化 ${ro.lambda}）で行います。` : '品質が高いので既定の設定で行います。');
+    if (allowed && $('jpegDn').checked) {
+      if (dnActive()) t += '表示は、ブロックノイズと色にじみを除いた入力から戻しています。';
+      else { t += '入力のブロックノイズを除いています…'; if (dnKey !== curKey()) startDn(); }
+    }
+    info.textContent = t; $('jpegDnLabel').hidden = !allowed;
+  }
+  function startDn() {
+    const key = dnKey = curKey(), img = { ...swFull, data: Float32Array.from(swFull.data) };
+    if (dnWorker) dnWorker.terminate();
+    dnWorker = makeWorker();
+    call(dnWorker, { op: 'jpegDenoise', img, info: swJpeg.info, opts: { scaled: mode === 'given' && scaled } }, null, [img.data.buffer])
+      .then(r => { if (key !== curKey()) return; if (!r) { dnKey = ''; return; } dn = { key, full: r, prev: resizeImg(r, swPrev.w, swPrev.h) }; refreshJpeg(); schedule(); })
+      .catch(e => { if (!e.cancelled) console.warn(e); if (key === dnKey) dnKey = ''; });
+  }
+  $('jpegDn').addEventListener('change', () => { refreshJpeg(); schedule(); });
 
   // ---- 描画 ----
   let pending = false;
@@ -96,7 +125,7 @@
     let shown;
     if (holdCompare) shown = mode === 'self' ? origPrev : swPrev;
     else if (view !== 'simple' && hq && hq.key === hqKey()) shown = hq.prev;
-    else shown = E.warp(swPrev, up, -1).img;
+    else shown = E.warp(dnActive() ? dn.prev : swPrev, up, -1).img;
     ctxR.putImageData(toImageData(shown), 0, 0);
     if (!holdCompare && view === 'conf' && hq && hq.key === hqKey()) drawConfidence();
     meter(shown === hq?.prev ? null : shown);
@@ -212,8 +241,15 @@
     if (pool) return pool;
     const src = $('engine-src').textContent + '\n' + $('worker-src').textContent, url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
     const n = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 2));
-    pool = Array.from({ length: n }, () => { const w = new Worker(url); w.onmessage = e => { const h = waiters.get(e.data.id); if (!h) return; if (e.data.progress != null) { h.progress && h.progress(e.data.progress); return; } waiters.delete(e.data.id); e.data.error ? h.reject(new Error(e.data.error)) : h.resolve(e.data.result); }; return w; });
+    pool = Array.from({ length: n }, () => makeWorker(url));
     return pool;
+  }
+  let workerUrl = null;
+  function makeWorker(url) {
+    url = url || workerUrl || (workerUrl = URL.createObjectURL(new Blob([$('engine-src').textContent + '\n' + $('worker-src').textContent], { type: 'text/javascript' })));
+    const w = new Worker(url);
+    w.onmessage = e => { const h = waiters.get(e.data.id); if (!h) return; if (e.data.progress != null) { h.progress && h.progress(e.data.progress); return; } waiters.delete(e.data.id); e.data.error ? h.reject(new Error(e.data.error)) : h.resolve(e.data.result); };
+    return w;
   }
   function resetPool() { if (pool) pool.forEach(w => w.terminate()); pool = null; for (const h of waiters.values()) h.reject(Object.assign(new Error('cancelled'), { cancelled: true })); waiters.clear(); }
   const call = (w, msg, progress, transfer) => new Promise((resolve, reject) => { const id = ++msgId; waiters.set(id, { resolve, reject, progress }); w.postMessage({ ...msg, id }, transfer || []); });
@@ -304,19 +340,12 @@
     try {
       const y = await getSwFull(); if (token !== runToken) return;
       const p = undoPixel(y.w, y.h), key = hqKey();
-      let jpeg; const ju = swJpeg ? swJpeg.usable : null, want = $('useJpeg').checked;
-      if (swJpeg && ju.ok && want) jpeg = { info: swJpeg.info, offset: { ox: 0, oy: 0 } };
-      // 計測（JPEG 64件）では制約あり−なし の中央値 −0.12dB（−1.6〜+1.0）とわずかに逆効果だったので既定はオフ
-      $('jpegNote').innerHTML = !swJpeg ? 'JPEGではない（またはJPEGの情報が読めない）ので、圧縮の制約は使えません。'
-        : !ju.ok ? `JPEGですが、${ju.reason}、圧縮の制約は使えません。`
-        : want ? `JPEG（推定品質 ${swJpeg.info.quality}・${swJpeg.info.sampling}）の量子化と矛盾しない解に絞り込みます。手元の計測では平均するとほぼ効果がなく、画像によっては少し悪化します。`
-        : `JPEG（推定品質 ${swJpeg.info.quality}・${swJpeg.info.sampling}）を検出しました。量子化の制約は、手元の計測で平均 −0.1dB とわずかに逆効果だったため使っていません（上のチェックで試せます）。`;
       const onProgress = f => { if (token === runToken) prog.value = f; };
       let r, engine = 'CPU';
       if (gpu === undefined) gpu = createGpu();
-      const ro = E.reconOpts(imgSituation);
-      if (gpu && !gpu.lost) { try { r = await gpu.reconstruct(y, p, { ...ro, jpeg, onProgress }); engine = 'GPU'; } catch (e) { if (!['CONTEXT_LOST', 'TOO_LARGE'].includes(e.code)) console.warn(e); if (e.code === 'CONTEXT_LOST') gpu = null; } }
-      if (!r) { const w = getPool()[0], yc = { ...y, data: Float32Array.from(y.data) }; r = await call(w, { op: 'recon', y: yc, p, opts: { ...ro, jpeg } }, onProgress, [yc.data.buffer]); }
+      const ro = E.reconOpts(imgSituation, jpegProf()); // JPEG の品質に応じて正則化を強める（JPEG のノイズの持ち上げを抑える）
+      if (gpu && !gpu.lost) { try { r = await gpu.reconstruct(y, p, { ...ro, onProgress }); engine = 'GPU'; } catch (e) { if (!['CONTEXT_LOST', 'TOO_LARGE'].includes(e.code)) console.warn(e); if (e.code === 'CONTEXT_LOST') gpu = null; } }
+      if (!r) { const w = getPool()[0], yc = { ...y, data: Float32Array.from(y.data) }; r = await call(w, { op: 'recon', y: yc, p, opts: { ...ro } }, onProgress, [yc.data.buffer]); }
       if (token !== runToken) return;
       hq = { x: r.x, coverage: r.coverage, key, prev: resizeImg(r.x, swPrev.w, swPrev.h), psnr: null };
       if (mode === 'self') { const pa = applyPixel(orig.w, orig.h); hq.psnr = E.psnr(orig, r.x, disk(orig.w, orig.h, pa)); }
@@ -338,7 +367,7 @@
   $('vConf').addEventListener('click', () => setView('conf'));
   $('saveBtn').addEventListener('click', async () => {
     const y = await getSwFull(); if (!y) return;
-    const im = view !== 'simple' && hq && hq.key === hqKey() ? hq.x : E.warp(y, undoPixel(y.w, y.h), -1).img;
+    const im = view !== 'simple' && hq && hq.key === hqKey() ? hq.x : E.warp(dnActive() ? dn.full : y, undoPixel(y.w, y.h), -1).img;
     const blob = await new Promise(r => canvasOf(im).toBlob(r, 'image/png'));
     const img = $('saveImg'); if (img.src) URL.revokeObjectURL(img.src); img.src = URL.createObjectURL(blob); $('saveBox').hidden = false;
   });
@@ -366,6 +395,6 @@
     setOriginal(imgFromCanvas(c), '');
   }
   syncControls();
-  globalThis.__lab = { get U() { return U; }, get ap() { return ap; }, get hq() { return hq; } };
+  globalThis.__lab = { get U() { return U; }, get ap() { return ap; }, get hq() { return hq; }, get dnActive() { return dnActive(); } };
   Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), new Promise(r => setTimeout(r, 1500))]).then(sample);
 }
