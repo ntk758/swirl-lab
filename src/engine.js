@@ -797,6 +797,98 @@
     return { x, coverage: cov, reg };
   };
 
+  // ===================== interpolation trace（加工時の補間の痕跡） =====================
+  // 渦をかけた時、出力画素 p は元画像の (tx,ty)=mapPoint(θ,p,+1) を補間して作られる。補間は端数 f に応じて
+  // 最も細かい模様（ナイキスト成分）を H_K(f) 倍に弱めるので、p の高周波量 e(p) は H_K(fx)²·H_K(fy)² に比例して揺れる。
+  // 画素ごとには弱い手がかりだが、渦の範囲全体の相関を取ると、θ が正解の時だけ有意に正になる。
+  // useNorm/pred/zThr は調整用写真（astronaut・coffee、208 行）の正解パラメータでの z で決めた（台帳 Task 2 参照）。
+  // zThr は探索で最大化した後の値に対する閾値なので、Task 3 で縮小画像の仕上げ後の z を測って確定する。
+  const TRACE = { zThr: 5, useNorm: true, pred: 'band', lut: 1024 };
+  E.TRACE = TRACE;
+  function beta3(x) { x = Math.abs(x); if (x < 1) return 2 / 3 - x * x + x * x * x / 2; if (x < 2) { const t = 2 - x; return t * t * t / 6; } return 0; }
+  // ナイキスト成分の保持率 Σ_k w_k(f)(−1)^k（Bスプラインは補間型に換算するため Σ_k β3(k)(−1)^k = 1/3 で割る）
+  E.HK = function (kernel, f) {
+    if (kernel === 'bicubic') { const o = [0, 0, 0, 0]; keys(f, o); return -o[0] + o[1] - o[2] + o[3]; }
+    if (kernel === 'bspline') { let s = 0; for (let k = -1; k <= 2; k++) s += beta3(f - k) * (k & 1 ? -1 : 1); return s * 3; }
+    return 1 - 2 * f;
+  };
+  const hk2 = {};
+  function hk2Lut(kernel) {
+    if (hk2[kernel]) return hk2[kernel];
+    const n = TRACE.lut, t = new Float32Array(n + 1);
+    for (let i = 0; i <= n; i++) { const v = E.HK(kernel, i / n); t[i] = v * v; }
+    return (hk2[kernel] = t);
+  }
+  // 帯域版の予測: 2次元ラプラシアンの通過帯域（白色の模様を仮定）での、補間による高周波量の残り方 (fx,fy) の表。
+  // ナイキストだけを見る H² の積より、ラプラシアンが実際に拾う帯域の重みを正しく反映する。
+  const NF2 = 32, band2 = {};
+  function bandLut(kernel) {
+    if (band2[kernel]) return band2[kernel];
+    const NW = 24, t = new Float64Array((NF2 + 1) * (NF2 + 1)), ws = Array.from({ length: NW }, (_, i) => (i + 0.5) / NW * Math.PI), o = [0, 0, 0, 0];
+    const resp = (w, f) => {
+      let re = 0, im = 0;
+      if (kernel === 'bicubic') { keys(f, o); for (let k = -1; k <= 2; k++) { re += o[k + 1] * Math.cos(w * k); im -= o[k + 1] * Math.sin(w * k); } }
+      else { re = 1 - f + f * Math.cos(w); im = -f * Math.sin(w); }
+      return re * re + im * im;
+    };
+    const R = ws.map(w => Array.from({ length: NF2 + 1 }, (_, j) => resp(w, j / NF2)));
+    for (let a = 0; a < NW; a++) for (let b = 0; b < NW; b++) {
+      const L = 4 - 2 * Math.cos(ws[a]) - 2 * Math.cos(ws[b]), W = L * L;
+      for (let i = 0; i <= NF2; i++) for (let j = 0; j <= NF2; j++) t[i * (NF2 + 1) + j] += W * R[a][i] * R[b][j];
+    }
+    return (band2[kernel] = t);
+  }
+  E.tracePrep = function (img, scale = 1) {
+    const { w, h, c, data } = img, n = w * h, L = new Float32Array(n), e = new Float32Array(n), en = new Float32Array(n);
+    if (c === 1) for (let i = 0; i < n; i++) L[i] = data[i];
+    else for (let i = 0; i < n; i++) L[i] = 0.299 * data[i * c] + 0.587 * data[i * c + 1] + 0.114 * data[i * c + 2];
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x, v = 4 * L[i] - L[i - 1] - L[i + 1] - L[i - w] - L[i + w]; e[i] = v * v; }
+    // 局所平均（9×9）で割った版：模様の濃い所に引っ張られにくい
+    const I = new Float64Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) { let rs = 0; for (let x = 0; x < w; x++) { rs += e[y * w + x]; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + rs; } }
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const x0 = Math.max(0, x - 4), x1 = Math.min(w, x + 5), y0 = Math.max(0, y - 4), y1 = Math.min(h, y + 5);
+      const m = (I[y1 * (w + 1) + x1] - I[y0 * (w + 1) + x1] - I[y1 * (w + 1) + x0] + I[y0 * (w + 1) + x0]) / ((x1 - x0) * (y1 - y0));
+      en[y * w + x] = e[y * w + x] / (m + 1);
+    }
+    return { w, h, e, en, scale };
+  };
+  // 痕跡スコア F(θ): 渦の影響範囲（|a|·ρ ≥ 0.5px、extent まで）での e と予測 H²·H² の相関
+  E.traceScore = function (ctx, np, kernel = 'bilinear') {
+    const { w, h } = ctx, e = TRACE.useNorm ? ctx.en : ctx.e, band = TRACE.pred === 'band', lut = band ? bandLut(kernel) : hk2Lut(kernel), N = band ? NF2 : TRACE.lut;
+    const p = E.toPixel(np, w, h), f = E.profile(p), k = p.k || 1, ext = E.extent(p), cx = p.cx, cy = p.cy;
+    const x0 = Math.max(1, Math.floor(cx - ext)), x1 = Math.min(w - 1, Math.ceil(cx + ext) + 1), y0 = Math.max(1, Math.floor(cy - ext / k)), y1 = Math.min(h - 1, Math.ceil(cy + ext / k) + 1);
+    let n = 0, se = 0, sp = 0, see = 0, spp = 0, sep = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const dx = x - cx, dy = (y - cy) * k, rho = Math.hypot(dx, dy);
+      if (rho > ext) continue;
+      const a = f(rho);
+      if (Math.abs(a) * rho < 0.5) continue;
+      const cs = Math.cos(a), sn = Math.sin(a), sx = cx + cs * dx - sn * dy, sy = cy + (sn * dx + cs * dy) / k;
+      if (sx < 0 || sy < 0 || sx > w - 1 || sy > h - 1) continue;
+      const fx = (sx - Math.floor(sx)) * N, fy = (sy - Math.floor(sy)) * N, ix = Math.min(N - 1, fx | 0), iy = Math.min(N - 1, fy | 0), ux = fx - ix, uy = fy - iy;
+      let pr;
+      if (band) { const r0 = ix * (N + 1) + iy, r1 = r0 + N + 1; pr = (lut[r0] * (1 - ux) + lut[r1] * ux) * (1 - uy) + (lut[r0 + 1] * (1 - ux) + lut[r1 + 1] * ux) * uy; }
+      else pr = (lut[ix] + (lut[ix + 1] - lut[ix]) * ux) * (lut[iy] + (lut[iy + 1] - lut[iy]) * uy);
+      const v = e[y * w + x];
+      n++; se += v; sp += pr; see += v * v; spp += pr * pr; sep += v * pr;
+    }
+    if (n < 64) return 0;
+    const cov = sep / n - (se / n) * (sp / n), ve = see / n - (se / n) ** 2, vp = spp / n - (sp / n) ** 2;
+    return ve > 0 && vp > 0 ? cov / Math.sqrt(ve * vp) : 0;
+  };
+  const median = a => { const s = Float64Array.from(a).sort(), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  // 有意性: 中心を ±1.5〜3px ずらした 24 点（針の外＝痕跡と合っていない時）を帰無分布として z を出す
+  E.traceZ = function (ctx, np, kernel = 'bilinear') {
+    const F = E.traceScore(ctx, np, kernel), nul = [];
+    for (const r of [1.5, 2.25, 3]) for (let i = 0; i < 8; i++) {
+      const t = i * Math.PI / 4 + (r === 2.25 ? Math.PI / 8 : 0);
+      nul.push(E.traceScore(ctx, { ...np, xn: np.xn + r * Math.cos(t) / (ctx.w - 1), yn: np.yn + r * Math.sin(t) / (ctx.h - 1) }, kernel));
+    }
+    const md = median(nul), mad = median(nul.map(v => Math.abs(v - md)));
+    return { F, z: (F - md) / (1.4826 * mad + 1e-6) };
+  };
+
   // ===================== JPEG =====================
   const ZZ = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
   const STD_LUMA = [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99];
