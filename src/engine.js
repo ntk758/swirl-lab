@@ -611,6 +611,7 @@
       case 'fit': { const prep = preps.get(task.level), sign = task.sign || E.signOf(prep, task.cand); return E.fitParametric(prep, task.cand, task.model, sign); }
       case 'free': return E.fitFree(preps.get(task.level), task.init);
       case 'refine': { const prep = preps.get(task.level), p = E.refineParams(prep, task.np, { wide: task.level === 'hi' }); return { p, cues: task.level === 'hi' ? null : E.cues(prep, p) }; }
+      case 'tracePolish': return E.tracePolish(E.tracePrep(task.lum), task.np, task.kernel);
       default: throw new Error('unknown task ' + task.kind);
     }
   };
@@ -622,14 +623,24 @@
   E.ESTIMATE_LEVELS = { c: 256, lo: 192, mid: 320, f: 96, hi: 640 };
   E.localRunner = async function (grays) { const preps = E.makePreps(grays); return async tasks => tasks.map(t => E.runTask(preps, t)); };
 
-  E.estimate = async function (img, { autoCenter = true, hint } = {}, makeRunner = E.localRunner, onProgress = () => {}) {
+  // 中心検出の候補数（輪郭の減り方・全体当てはめ）と、精密段階（痕跡の照合・なめらかさ詰め）にかける候補の数
+  E.CAND = { texture: 4, fit: 2, precise: 3 };
+  E.resizeImg = function (img, side) {
+    const sc = Math.min(1, side / Math.max(img.w, img.h)), W = Math.max(2, Math.round(img.w * sc)), H = Math.max(2, Math.round(img.h * sc)), c = img.c, out = E.newImg(W, H, c);
+    if (W === img.w && H === img.h) return img;
+    for (let ch = 0; ch < c; ch++) { const g = new Float32Array(img.w * img.h); for (let i = 0; i < g.length; i++) g[i] = img.data[i * c + ch]; const r = resizeGray(g, img.w, img.h, W, H); for (let i = 0; i < W * H; i++) out.data[i * c + ch] = r[i]; }
+    return out;
+  };
+  // opts: autoCenter, hint, scaled（アプリが縮小した画像＝痕跡は消えている）, recon（なめらかさ詰め用の復元。GPU を渡せる）,
+  // shouldStop（「ここで止める」。各段の終わりで確認し、その時点の最良を返す）
+  E.estimate = async function (img, { autoCenter = true, hint, scaled = false, recon, shouldStop } = {}, makeRunner = E.localRunner, onProgress = () => {}) {
     const L = E.ESTIMATE_LEVELS, [gc, glo, gmid, gf, ghi] = E.grayPyramid(img, [L.c, L.lo, L.mid, L.f, L.hi]);
     const run = await makeRunner({ c: gc, lo: glo, mid: gmid, f: gf, hi: ghi });
     onProgress('centers');
     let centers;
     if (autoCenter) {
       // 2つの独立した検出器（局所の輪郭の減り方／低解像度での全体当てはめ）の候補を合わせる
-      const [a, b] = await run([{ kind: 'centers', K: 4 }, { kind: 'centersFit', K: 2 }]);
+      const [a, b] = await run([{ kind: 'centers', K: E.CAND.texture }, { kind: 'centersFit', K: E.CAND.fit }]);
       centers = a.slice();
       for (const c of b) if (centers.every(q => Math.hypot(q.xn - c.xn, q.yn - c.yn) > 0.05)) centers.push(c);
     } else [centers] = await run([{ kind: 'centers', K: 2, region: hint }]);
@@ -650,7 +661,49 @@
     const best = ranked[0];
     // 渦だと言える根拠が弱い（輪郭がほとんど減らない）か、独立した手がかりと矛盾する（輪のつながりが悪化）なら「自信なし」
     const noSwirl = !best || best.cues.c1local > WEIGHTS.noSwirl || best.cues.c3 > WEIGHTS.c3veto;
-    return { noSwirl, cands: ranked.map(r => ({ p: E.toPixel(r.p, img.w, img.h), np: r.p, score: r.score, cues: r.cues })) };
+    let cands = ranked.map(r => ({ p: E.toPixel(r.p, img.w, img.h), np: r.p, score: r.score, cues: r.cues })), trace = null;
+    const stop = () => !!(shouldStop && shouldStop());
+    // 精密段階（縮小されていない画像だけ）: 中心が 0.03 以上離れた上位候補ごとに、
+    // ① そのまま痕跡で仕上げ → ② 有意でなければなめらかさ詰めを足場にしてもう一度。痕跡が有意になった候補だけ値を置き換える。
+    if (!scaled && cands.length && !stop()) {
+      const picks = [];
+      for (const c of cands) { if (picks.every(q => Math.hypot(q.np.xn - c.np.xn, q.np.yn - c.np.yn) >= 0.03)) picks.push(c); if (picks.length >= E.CAND.precise) break; }
+      const yw = E.resizeImg(img, E.SMOOTH.side), reconFn = recon || (async (yy, p, o) => E.reconstruct(yy, p, o));
+      const jOf = async (np, region) => { const p = E.toPixel(np, yw.w, yw.h), r = await reconFn(yw, p, { iters: E.SMOOTH.iters }); return E.smoothJ(r.x, region); };
+      const traceAt = async np => {
+        const lum = E.lumaCrop(img, np);
+        const res = await run([1, 2, 3, 4].map(n => ({ kind: 'tracePolish', lum, np: E.scaleCurve(np, 1 / n) })));
+        const hits = res.map((r, i) => ({ n: i + 1, np: E.scaleCurve(r.np, i + 1), F: r.F, z: r.z, kernel: 'bilinear' })).filter(h => h.z >= TRACE.zThr);
+        if (!hits.length) return null;
+        // 重ねがけの判定: n 倍したカーブでの J が最小のもの。J が開始点より 2% を超えて悪くなるものは採らない
+        const region = E.smoothRegion([np, ...hits.map(h => h.np)], yw.w, yw.h), j0 = await jOf(np, region);
+        let bestHit = null;
+        for (const h of hits) { h.J = await jOf(h.np, region); if (h.J <= 1.02 * j0 && (!bestHit || h.J < bestHit.J)) bestHit = h; }
+        return bestHit;
+      };
+      for (const c of picks) {
+        if (stop()) break;
+        onProgress('trace');
+        let tr = await traceAt(c.np);
+        if (!tr && E.SMOOTH.enabled && !stop()) {
+          onProgress('smooth');
+          const sm = await E.smoothRefine(yw, c.np, { recon: reconFn, shouldStop: stop });
+          if (stop()) break;
+          onProgress('trace');
+          tr = await traceAt(sm);
+        }
+        if (tr) c.trace = tr;
+      }
+      const traced = picks.filter(c => c.trace).sort((a, b) => b.trace.z - a.trace.z);
+      if (traced.length) {
+        const b = traced[0];
+        trace = { z: b.trace.z, F: b.trace.F, kernel: b.trace.kernel, n: b.trace.n };
+        cands = [{ ...b, np: b.trace.np, p: E.toPixel(b.trace.np, img.w, img.h), trace }, ...cands.filter(c => c !== b)];
+      }
+      for (const c of cands) delete c.trace;
+      if (trace) cands[0].trace = trace;
+    }
+    return { noSwirl: trace ? false : noSwirl, situation: trace ? 'trace' : 'notrace', trace, cands };
   };
 
   // ===================== reconstruction (CPU) =====================
@@ -858,7 +911,7 @@
   // 画素ごとには弱い手がかりだが、渦の範囲全体の相関を取ると、θ が正解の時だけ有意に正になる。
   // useNorm/pred/zThr は調整用写真（astronaut・coffee、208 行）の正解パラメータでの z で決めた（台帳 Task 2 参照）。
   // zThr は探索で最大化した後の z に対する閾値: 縮小画像・渦のない写真に n=1..4 の仕上げをかけた最大の z が 6.5 以上になったのは 66 件中 1 件。
-  const TRACE = { zThr: 6.5, useNorm: true, pred: 'band', lut: 1024 };
+  const TRACE = { zThr: 6.5, useNorm: true, pred: 'band', lut: 1024, minPix: 2000 };
   E.TRACE = TRACE;
   function beta3(x) { x = Math.abs(x); if (x < 1) return 2 / 3 - x * x + x * x * x / 2; if (x < 2) { const t = 2 - x; return t * t * t / 6; } return 0; }
   // ナイキスト成分の保持率 Σ_k w_k(f)(−1)^k（Bスプラインは補間型に換算するため Σ_k β3(k)(−1)^k = 1/3 で割る）
@@ -893,26 +946,33 @@
     }
     return (band2[kernel] = t);
   }
-  E.tracePrep = function (img, scale = 1) {
-    const { w, h, c, data } = img, n = w * h, L = new Float32Array(n), e = new Float32Array(n), en = new Float32Array(n);
-    if (c === 1) for (let i = 0; i < n; i++) L[i] = data[i];
-    else for (let i = 0; i < n; i++) L[i] = 0.299 * data[i * c] + 0.587 * data[i * c + 1] + 0.114 * data[i * c + 2];
-    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x, v = 4 * L[i] - L[i - 1] - L[i + 1] - L[i - w] - L[i + w]; e[i] = v * v; }
-    // 局所平均（9×9）で割った版：模様の濃い所に引っ張られにくい
-    const I = new Float64Array((w + 1) * (h + 1));
-    for (let y = 0; y < h; y++) { let rs = 0; for (let x = 0; x < w; x++) { rs += e[y * w + x]; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + rs; } }
-    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-      const x0 = Math.max(0, x - 4), x1 = Math.min(w, x + 5), y0 = Math.max(0, y - 4), y1 = Math.min(h, y + 5);
-      const m = (I[y1 * (w + 1) + x1] - I[y0 * (w + 1) + x1] - I[y1 * (w + 1) + x0] + I[y0 * (w + 1) + x0]) / ((x1 - x0) * (y1 - y0));
-      en[y * w + x] = e[y * w + x] / (m + 1);
+  // 痕跡の照合に使う範囲の輝度（0〜255）を切り出す。大きな画像でも渦の影響範囲（強さ・半径 5% 増し＋4px）だけを持つ。
+  E.lumaCrop = function (img, np) {
+    const { w, h, c, data } = img, r = E.reconRegion(E.toPixel(E.scaleCurve(np, 1.05, 1.05), w, h), w, h);
+    const x0 = Math.max(0, r.x0 - 4), y0 = Math.max(0, r.y0 - 4), x1 = Math.min(w, r.x1 + 4), y1 = Math.min(h, r.y1 + 4), cw = x1 - x0, ch = y1 - y0, L = new Float32Array(Math.max(0, cw * ch));
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = y * w + x, o = (y - y0) * cw + x - x0; L[o] = c === 1 ? data[i] : 0.299 * data[i * c] + 0.587 * data[i * c + 1] + 0.114 * data[i * c + 2]; }
+    return { lum: true, w, h, x0, y0, cw, ch, data: L };
+  };
+  // 高周波量 e(p) = (4L − 上下左右)² と、9×9 の局所平均で割った e_n。src は画像か lumaCrop の結果。
+  E.tracePrep = function (src, scale = 1) {
+    let full = src;
+    if (!src.lum) { const { w, h, c, data } = src, L = new Float32Array(w * h); for (let i = 0; i < w * h; i++) L[i] = c === 1 ? data[i] : 0.299 * data[i * c] + 0.587 * data[i * c + 1] + 0.114 * data[i * c + 2]; full = { w, h, x0: 0, y0: 0, cw: w, ch: h, data: L }; }
+    const { w, h, x0: ox, y0: oy, cw, ch, data: L } = full, n = cw * ch, e = new Float32Array(n), en = new Float32Array(n);
+    for (let y = 1; y < ch - 1; y++) for (let x = 1; x < cw - 1; x++) { const i = y * cw + x, v = 4 * L[i] - L[i - 1] - L[i + 1] - L[i - cw] - L[i + cw]; e[i] = v * v; }
+    const I = new Float64Array((cw + 1) * (ch + 1));
+    for (let y = 0; y < ch; y++) { let rs = 0; for (let x = 0; x < cw; x++) { rs += e[y * cw + x]; I[(y + 1) * (cw + 1) + x + 1] = I[y * (cw + 1) + x + 1] + rs; } }
+    for (let y = 1; y < ch - 1; y++) for (let x = 1; x < cw - 1; x++) {
+      const a0 = Math.max(0, x - 4), a1 = Math.min(cw, x + 5), b0 = Math.max(0, y - 4), b1 = Math.min(ch, y + 5);
+      const m = (I[b1 * (cw + 1) + a1] - I[b0 * (cw + 1) + a1] - I[b1 * (cw + 1) + a0] + I[b0 * (cw + 1) + a0]) / ((a1 - a0) * (b1 - b0));
+      en[y * cw + x] = e[y * cw + x] / (m + 1);
     }
-    return { w, h, e, en, scale };
+    return { w, h, ox, oy, cw, ch, e, en, scale };
   };
   // 痕跡スコア F(θ): 渦の影響範囲（|a|·ρ ≥ 0.5px、extent まで）での e と予測 H²·H² の相関
   E.traceScore = function (ctx, np, kernel = 'bilinear', dmax = Infinity) {
-    const { w, h } = ctx, e = TRACE.useNorm ? ctx.en : ctx.e, band = TRACE.pred === 'band', lut = band ? bandLut(kernel) : hk2Lut(kernel), N = band ? NF2 : TRACE.lut;
+    const { w, h, ox, oy, cw, ch } = ctx, e = TRACE.useNorm ? ctx.en : ctx.e, band = TRACE.pred === 'band', lut = band ? bandLut(kernel) : hk2Lut(kernel), N = band ? NF2 : TRACE.lut;
     const p = E.toPixel(np, w, h), f = E.profile(p), k = p.k || 1, ext = E.extent(p), cx = p.cx, cy = p.cy;
-    const x0 = Math.max(1, Math.floor(cx - ext)), x1 = Math.min(w - 1, Math.ceil(cx + ext) + 1), y0 = Math.max(1, Math.floor(cy - ext / k)), y1 = Math.min(h - 1, Math.ceil(cy + ext / k) + 1);
+    const x0 = Math.max(ox + 1, Math.floor(cx - ext)), x1 = Math.min(ox + cw - 1, Math.ceil(cx + ext) + 1), y0 = Math.max(oy + 1, Math.floor(cy - ext / k)), y1 = Math.min(oy + ch - 1, Math.ceil(cy + ext / k) + 1);
     let n = 0, se = 0, sp = 0, see = 0, spp = 0, sep = 0;
     for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
       const dx = x - cx, dy = (y - cy) * k, rho = Math.hypot(dx, dy);
@@ -926,10 +986,10 @@
       let pr;
       if (band) { const r0 = ix * (N + 1) + iy, r1 = r0 + N + 1; pr = (lut[r0] * (1 - ux) + lut[r1] * ux) * (1 - uy) + (lut[r0 + 1] * (1 - ux) + lut[r1 + 1] * ux) * uy; }
       else pr = (lut[ix] + (lut[ix + 1] - lut[ix]) * ux) * (lut[iy] + (lut[iy + 1] - lut[iy]) * uy);
-      const v = e[y * w + x];
+      const v = e[(y - oy) * cw + x - ox];
       n++; se += v; sp += pr; see += v * v; spp += pr * pr; sep += v * pr;
     }
-    if (n < 64) return 0;
+    if (n < TRACE.minPix) return NaN; // 画素が少なすぎると相関が当てにならない
     const cov = sep / n - (se / n) * (sp / n), ve = see / n - (se / n) ** 2, vp = spp / n - (sp / n) ** 2;
     return ve > 0 && vp > 0 ? cov / Math.sqrt(ve * vp) : 0;
   };
@@ -941,8 +1001,10 @@
       const t = i * Math.PI / 4 + (r === 2.25 ? Math.PI / 8 : 0);
       nul.push(E.traceScore(ctx, { ...np, xn: np.xn + r * Math.cos(t) / (ctx.w - 1), yn: np.yn + r * Math.sin(t) / (ctx.h - 1) }, kernel));
     }
-    const md = median(nul), mad = median(nul.map(v => Math.abs(v - md)));
-    return { F, z: (F - md) / (1.4826 * mad + 1e-6) };
+    const ok = nul.filter(v => !Number.isNaN(v));
+    if (Number.isNaN(F) || ok.length < 12) return { F: 0, z: 0 };
+    const md = median(ok), mad = median(ok.map(v => Math.abs(v - md)));
+    return { F, z: (F - md) / (1.4826 * mad + 2e-4) };
   };
   // 回転カーブ全体を s 倍（自由カーブは節点ごと）、半径を r 倍、中心を (dx,dy) 画素ずらした NParams
   E.scaleCurve = function (np, s, r = 1, dxn = 0, dyn = 0) {
@@ -963,7 +1025,7 @@
     const at = v => E.scaleCurve(np, Math.exp(v[0]), Math.exp(v[1]), v[2] * ux, v[3] * uy);
     for (const [si, D] of Ds.entries()) {
       const Dm = Math.max(1, Math.min(D, md)), sa = Math.min(0.01, 0.5 / Dm), st = [sa, sa, 0.25, 0.25];
-      const f = v => Math.abs(v[0]) > lim || Math.abs(v[1]) > lim || Math.abs(v[2]) > 0.75 || Math.abs(v[3]) > 0.75 ? Infinity : -E.traceScore(ctx, at(v), kernel, D);
+      const f = v => { if (Math.abs(v[0]) > lim || Math.abs(v[1]) > lim || Math.abs(v[2]) > 0.75 || Math.abs(v[3]) > 0.75) return Infinity; const F = E.traceScore(ctx, at(v), kernel, D); return Number.isNaN(F) ? Infinity : -F; };
       [t] = patternSearch(t, f(t), st, st.map(v => v / 8), f, Math.floor(maxEval / Ds.length) + (si === Ds.length - 1 ? maxEval % Ds.length : 0));
     }
     const out = at(t), { F, z } = E.traceZ(ctx, out, kernel);
