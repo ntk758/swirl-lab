@@ -1,0 +1,13 @@
+s_astronaut_exp_10_p_png       center 0.00px A 0.08% z 7.3 71s
+s_astronaut_exp_10_n_q90       center 0.12px A 1.17% z 4.0 210s
+s_astronaut_quad_360_n_png     center 0.31px A 10.04% z 6.0 35s
+s_astronaut_lin_360_p_q90      center 2.14px A 9.91% z 3.0 37s
+s_coffee_exp_10_p_png          center 0.00px A 0.10% z 8.9 52s
+s_coffee_exp_10_n_q90          center 0.12px A 5.51% z 3.6 131s
+s_astronaut_exp_10_p_rs075     center 0.62px A 12.53% z 3.4 41s
+s_astronaut_exp_25_n_rs075     center 0.19px A 26.99% z 5.9 82s
+s_astronaut_quad_720_p_rs075   center 4.49px A 6.81% z 2.2 17s
+s_astronaut_lin_360_n_rs075    center 4.43px A 3.75% z 4.7 50s
+s_coffee_exp_10_p_rs075        center 0.20px A 33.19% z 5.4 28s
+s_coffee_exp_25_n_rs075        center 0.28px A 20.70% z 5.1 54s
+G2b試作1: 成功 2/6（基準 60%）、誤検出 0/6（基準 5%）、時間 中央値 52s（基準 60s）
