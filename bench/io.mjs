@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import sharp from '/opt/npm-tools/node_modules/sharp/dist/index.mjs';
+import sharp from 'sharp';
 await import('../src/engine.js');
 const E = globalThis.SwirlEngine;
 export const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');

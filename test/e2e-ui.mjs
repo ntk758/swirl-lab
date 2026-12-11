@@ -1,7 +1,7 @@
 // node build.mjs && node test/e2e-ui.mjs
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync } from 'node:fs';
-import sharp from '/opt/npm-tools/node_modules/sharp/dist/index.mjs';
+import sharp from 'sharp';
 import { launch, distUrl } from './browser.mjs';
 const browser = await launch();
 const results = [];

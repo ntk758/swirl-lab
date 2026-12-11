@@ -87,7 +87,7 @@ test('adjoint table uses typed arrays only and matches opB', () => {
 });
 
 // ---- 入力の JPEG ノイズ除去（輝度の MAP 復号＋色を輝度で整える）----
-import sharp from '/opt/npm-tools/node_modules/sharp/dist/index.mjs';
+import sharp from 'sharp';
 import { readFileSync } from 'node:fs';
 import { ladderRows, FIX } from '../bench/io.mjs';
 const lad = (stem, q, sampling = '4:2:0', extra = r => !r.orientation) => ladderRows().find(r => r.stem === stem && r.q === q && r.sampling === sampling && extra(r));

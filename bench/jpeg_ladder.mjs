@@ -5,7 +5,7 @@
 //   --sweep: 高精度復元の λ×δ の掃引（Task 2 の表を決める）。
 import { readFileSync, appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import sharp from '/opt/npm-tools/node_modules/sharp/dist/index.mjs';
+import sharp from 'sharp';
 import { loadImg, ladderRows, truthParams, fileBytes, FIX } from './io.mjs';
 const E = globalThis.SwirlEngine;
 const args = Object.fromEntries(process.argv.slice(2).map((a, i, all) => a.startsWith('--') ? [a.slice(2), all[i + 1] && !all[i + 1].startsWith('--') ? all[i + 1] : true] : null).filter(Boolean));
